@@ -116,6 +116,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--margin-sensitivity", type=float, nargs="*", default=[0.3, 0.6])
     p.add_argument("--quick", action="store_true", help="Fewer repeats, splits and bootstrap draws")
     p.add_argument("--skip-tier2", action="store_true", help="Skip the two-email extension")
+    p.add_argument("--figures-only", action="store_true",
+                   help="Redraw every figure from saved outputs in --output-dir. No models are refit.")
     args = p.parse_args()
     if args.quick:
         args.repeats = min(args.repeats, 2)
@@ -715,6 +717,18 @@ def run_tier1(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
         profiles[p] = profile(df, masks[p])
     pd.DataFrame(profiles).T.to_csv(out / "shortlist_profiles.csv")
     pd.DataFrame(jac).to_csv(out / "jaccard.csv")
+    # Per-customer audit file: lets anyone recompute any lift at the cap by hand.
+    audit = df[["segment", "treatment", "visit", "spend"] + FEATURES].copy()
+    audit.insert(0, "row", np.arange(n))
+    audit["fold"] = fold_id
+    for p in POLICIES:
+        audit[f"score_{p}"] = scores[p]
+        audit[f"rank_in_fold_{p}"] = ranks[p]
+        audit[f"selected_{p}"] = masks[p].astype(int)
+    audit["mu1_raw"] = scores["_mu1_raw"]
+    audit["mu0_raw"] = scores["_mu0_raw"]
+    audit["p1_isotonic"] = scores["_p1_cal"]
+    audit.to_csv(out / "canonical_scores.csv", index=False, float_format="%.17g")
     # women's-buyer composition inside model shortlists explains the rule result
     composition = {p: {
         "share_womens_buyers": float(df.loc[masks[p], "womens"].mean()),
@@ -867,6 +881,7 @@ def run_tier1(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
         "diffs": diffs,
         "curves": curves,
         "qini_at_cap": qini["at_cap"],
+        "qini_curves": {k: v for k, v in qini.items() if k != "at_cap"},
         "jaccard": jac,
         "profiles": profiles,
         "composition": composition,
@@ -1046,8 +1061,31 @@ def save_two_email(summary: dict, path: Path) -> None:
 # --------------------------------------------------------------------------- entry
 
 
+def redraw_figures(out: Path) -> None:
+    """Rebuild all figures from results.json and the saved CSVs. Takes seconds."""
+    r = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    cf = r["crossfit"]
+    q = r["design"]["q"]
+    save_balance(pd.read_csv(out / "covariate_balance.csv"), out / "balance.png")
+    save_curves(cf["curves"], out / "uplift_at_q.png", q)
+    save_qini(cf["qini_curves"], out / "qini_v2.png", q)
+    at_cap = {p: {**v, "visit_ci": tuple(v["visit_ci"]), "spend_ci": tuple(v["spend_ci"])} for p, v in cf["at_cap"].items()}
+    save_tradeoff(at_cap, out / "tradeoff_visit_vs_spend.png")
+    save_split_sensitivity(r["split_sensitivity"], 42, out / "split_sensitivity.png")
+    audit = pd.read_csv(out / "canonical_scores.csv")
+    tr = audit["treatment"] == 1
+    save_calibration(audit.loc[tr, "visit"].to_numpy(), audit.loc[tr, "mu1_raw"].to_numpy(),
+                     audit.loc[tr, "p1_isotonic"].to_numpy(), out / "calibration_v2.png")
+    if "tier2" in r:
+        save_two_email(r["tier2"]["policies"], out / "two_email.png")
+    print(f"Redrew figures in {out}")
+
+
 def main() -> None:
     args = parse_args()
+    if args.figures_only:
+        redraw_figures(args.output_dir.resolve())
+        return
     start = time.time()
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)

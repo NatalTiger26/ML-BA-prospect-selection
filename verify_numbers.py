@@ -25,7 +25,7 @@ RESULTS = ROOT / "outputs_v2" / "results.json"
 REGISTRY = ROOT / "outputs_v2" / "slide_number_registry.json"
 DECK = ROOT / "slides" / "prospect_selection_v2.pptx"
 NOTES_MD = ROOT / "PRESENTER_NOTES.md"
-PROSE = [NOTES_MD, ROOT / "README.md", ROOT / "CHANGES.md", ROOT / "outputs_v2" / "variants_tried.md"]
+PROSE = [NOTES_MD, ROOT / "README.md", ROOT / "CHANGES.md", ROOT / "WORKFLOW.md", ROOT / "outputs_v2" / "variants_tried.md"]
 
 # Structural constants: design facts that are not results. Each is explained.
 STRUCTURAL = {

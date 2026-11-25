@@ -26,6 +26,7 @@ uv run python prospect_selection_v2.py          # analysis -> outputs_v2/
 uv run python slides/build_slides_v2.py         # slides and PRESENTER_NOTES.md
 uv run python verify_numbers.py                 # number and style check
 uv run python prospect_selection_v2.py --help   # options, for example --q 0.2
+uv run python prospect_selection_v2.py --figures-only   # redraw all figures from saved outputs, seconds
 ```
 
 ### Alternative: plain venv and pip (for teammates without uv)
@@ -57,6 +58,8 @@ uv run python prospect_selection.py        # writes outputs/
 uv run python slides/build_slides.py       # writes slides/prospect_selection.pptx
 ```
 
+A step-by-step guide to how everything fits together, and how to reproduce or check any figure or number, is in `WORKFLOW.md`.
+
 ## Data
 
 - Source: Kevin Hillstrom, *MineThatData E-Mail Analytics and Data Mining Challenge* (2008). Public. Original URL: <http://www.minethatdata.com/Kevin_Hillstrom_MineThatData_E-MailAnalytics_DataMiningChallenge_2008.03.20.csv>
@@ -85,6 +88,7 @@ Tier 1 uses the Womens E-Mail and No E-Mail arms (42,693 customers). Five-fold c
 | `covariate_balance.csv`, `balance.png` | Pre-campaign balance between arms |
 | `calibration_v2.png` | Calibration of the visit model, out of fold |
 | `two_email_policies.csv`, `two_email.png` | Tier 2 two-email extension (when run) |
+| `canonical_scores.csv` | One row per customer: out-of-fold score, rank in fold and selected flag for every policy (canonical repeat). Use it to recompute any lift by hand |
 | `slide_number_registry.json` | Every number the slide builder printed. Used by `verify_numbers.py` |
 | `variants_tried.md` | Log of every run and every change made after seeing results |
 

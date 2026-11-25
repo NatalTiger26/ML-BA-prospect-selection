@@ -42,3 +42,9 @@ Protocol fixed before running: all 64,000 customers, 5-fold cross-fitting on fol
 | 6 | Added paired differences vs "random, men's email" | After seeing that random men's email scored close to the targeted lists. Display only. | None on point estimates. |
 
 Optional item 14 (logistic regression vs HGB chosen by inner-fold Qini) was not run. Out-of-fold, features explain about 2.7% of visit variance, so a model switch is unlikely to matter, and adding a selection step adds risk. No other variants were tried.
+
+## Reproducibility additions (no effect on results)
+
+| # | What | Effect |
+|---|---|---|
+| 7 | Saved `canonical_scores.csv` (per-customer scores, ranks and selections) and full Qini curves in `results.json`. Added `--figures-only` to redraw figures from saved outputs. | No result changed. Numbers recomputed by hand from the audit file match the slides. |
