@@ -231,9 +231,14 @@ class Deck:
         body = "\n".join(f"- {p}" for p in points)
         if transition:
             body += f"\nTransition: {transition}"
-        notes(slide, f"{speaker}, about {seconds} seconds.\n" + body)
-        mins = f"{seconds // 60}:{seconds % 60:02d}"
-        block = [f"### Slide {number}. {title}", f"*{speaker}, {mins}*", ""]
+        if seconds:
+            head = f"{speaker}, about {seconds} seconds."
+            mins = f"*{speaker}, {seconds // 60}:{seconds % 60:02d}*"
+        else:
+            head = "Appendix slide. Not presented. Use for questions."
+            mins = "*Appendix, for Q&A only*"
+        notes(slide, head + "\n" + body)
+        block = [f"### Slide {number}. {title}", mins, ""]
         block += [f"- {p}" for p in points]
         if transition:
             block += ["", f"Transition: {transition}"]
@@ -546,7 +551,7 @@ class Deck:
             f"X-learner {spp(oc['x_learner']['visit_lift'])} pp {ci_pp(oc['x_learner']['visit_ci'])}, RFM {spp(oc['rfm']['visit_lift'])} pp.",
             "So the conclusion does not depend on the exact cap we chose.",
         ]
-        self.add_notes(s, f"A{number}" if appendix else 7, "Robustness across the cap", SPEAKERS[3], 75, pts,
+        self.add_notes(s, f"A{number}" if appendix else 7, "Robustness across the cap", SPEAKERS[3], 0 if appendix else 75, pts,
                        "" if appendix else "Finally, what we cannot claim.")
         return s
 

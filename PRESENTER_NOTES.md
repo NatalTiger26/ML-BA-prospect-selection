@@ -110,7 +110,7 @@ Transition: Finally, what we cannot claim.
 - Close. The decision is well posed, the evaluation is causal, and a simple rule is the honest recommendation for visits.
 
 ### Slide A1. Robustness across the cap
-*Speaker 3, 1:15*
+*Appendix, for Q&A only*
 
 - Result. At caps from 10% to 50%, the uplift models and the women's rule stay close on visits. X-learner minus rule ranges from -0.4 to +1.1 pp over that range.
 - At the smallest cap, 5%, the rule scores +9.3 pp and the X-learner +7.6 pp. Lists are small there and intervals are wide.
@@ -119,26 +119,26 @@ Transition: Finally, what we cannot claim.
 - So the conclusion does not depend on the exact cap we chose.
 
 ### Slide A2. v1 continuity
-*Any speaker, 0:00*
+*Appendix, for Q&A only*
 
 - The v2 script reruns v1 exactly. X-learner visit lift 0.0947 and RFM spend lift 1.9962 match v1.
 - Seed 42 was the most favourable of 21 splits for the X-learner (rank 1).
 
 ### Slide A3. Calibrated EV and calibration
-*Any speaker, 0:00*
+*Appendix, for Q&A only*
 
 - Calibrated EV gives +6.3 pp visits and $0.36 spend, cross-fitted. It sits between RFM and the rule.
 - Calibration changes probability levels, not the order of one model's scores. It matters for expected-value arithmetic, not for ranking.
 - Brier differences are tiny in both directions: v1 split 0.12519 to 0.12547, cross-fitted 0.12555 to 0.12543.
 
 ### Slide A4. Qini curve
-*Any speaker, 0:00*
+*Appendix, for Q&A only*
 
 - At the cap the Qini value (extra visits among the first 15.6%) is 238 for the rule, 249 for the X-learner, 265 for the T-learner and 181 for RFM.
 - Fact. 55% of customers are past women's buyers. Beyond that share the rule has no women's buyers left, so its curve flattens.
 
 ### Slide A5. Shortlist profiles
-*Any speaker, 0:00*
+*Appendix, for Q&A only*
 
 - Recency is months since last purchase. Newbie means a new customer in the past twelve months.
 - The full table and the Jaccard matrix are in outputs_v2/shortlist_profiles.csv and outputs_v2/jaccard.csv.
