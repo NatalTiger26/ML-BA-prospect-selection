@@ -89,6 +89,7 @@ Tier 1 uses the Womens E-Mail and No E-Mail arms (42,693 customers). Five-fold c
 | `calibration_v2.png` | Calibration of the visit model, out of fold |
 | `two_email_policies.csv`, `two_email.png` | Tier 2 two-email extension (when run) |
 | `canonical_scores.csv` | One row per customer: out-of-fold score, rank in fold and selected flag for every policy (canonical repeat). Use it to recompute any lift by hand |
+| `../PROJECT_GUIDE.html` | Plain-language guide to the whole project, built by `make_guide.py`. Open it in any browser |
 | `slide_number_registry.json` | Every number the slide builder printed. Used by `verify_numbers.py` |
 | `variants_tried.md` | Log of every run and every change made after seeing results |
 

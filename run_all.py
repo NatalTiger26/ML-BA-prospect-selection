@@ -1,4 +1,4 @@
-"""One-command run: analysis, slides, presenter notes, then the number check.
+"""One-command run: analysis, slides, presenter notes, number check, then PROJECT_GUIDE.html.
 
     uv run python run_all.py            # full run (about 2 to 4 minutes on a laptop)
     uv run python run_all.py --quick    # fewer repeats and bootstrap draws, for a smoke test
@@ -25,6 +25,7 @@ def main() -> None:
     run(["prospect_selection_v2.py", *extra])
     run(["slides/build_slides_v2.py"])
     run(["verify_numbers.py"])
+    run(["make_guide.py"])
 
 
 if __name__ == "__main__":
