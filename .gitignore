@@ -1,0 +1,10 @@
+# Python environments
+.venv/
+venv/
+.env/
+__pycache__/
+*.pyc
+
+# OS and Office artefacts
+.DS_Store
+~$*
