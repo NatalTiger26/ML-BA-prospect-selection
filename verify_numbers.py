@@ -1,11 +1,11 @@
-"""Check that every number in the v2 slides, speaker notes and PRESENTER_NOTES.md comes from results.json.
+"""Check that every number in the slides, speaker notes and PRESENTER_NOTES.md comes from results.json.
 
 A number on a slide passes if two things hold:
   1. It was produced by one of the builder's number formatters (recorded in
-     outputs_v2/slide_number_registry.json). This catches hand-typed numbers.
+     outputs/slide_number_registry.json). This catches hand-typed numbers.
      Plain integers interpolated directly from results.json are exempt from this step.
   2. It equals, after rounding to the decimals shown, some numeric value in
-     outputs_v2/results.json (or 100 times that value, for percentages and percentage points).
+     outputs/results.json (or 100 times that value, for percentages and percentage points).
 A short list of structural constants (fold count, 95% intervals, years, citation id) is allowed.
 The script also checks the prose for semicolons and em dashes.
 Exit code 1 if anything fails.
@@ -21,11 +21,11 @@ from pathlib import Path
 from pptx import Presentation
 
 ROOT = Path(__file__).resolve().parent
-RESULTS = ROOT / "outputs_v2" / "results.json"
-REGISTRY = ROOT / "outputs_v2" / "slide_number_registry.json"
-DECK = ROOT / "slides" / "prospect_selection_v2.pptx"
+RESULTS = ROOT / "outputs" / "results.json"
+REGISTRY = ROOT / "outputs" / "slide_number_registry.json"
+DECK = ROOT / "slides" / "prospect_selection.pptx"
 NOTES_MD = ROOT / "PRESENTER_NOTES.md"
-PROSE = [NOTES_MD, ROOT / "README.md", ROOT / "CHANGES.md", ROOT / "WORKFLOW.md", ROOT / "outputs_v2" / "variants_tried.md"]
+PROSE = [NOTES_MD, ROOT / "README.md", ROOT / "outputs" / "variants_tried.md"]
 
 # Structural constants: design facts that are not results. Each is explained.
 STRUCTURAL = {

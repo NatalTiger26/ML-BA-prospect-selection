@@ -3,7 +3,7 @@
     uv run python run_all.py            # full run (about 2 to 4 minutes on a laptop)
     uv run python run_all.py --quick    # fewer repeats and bootstrap draws, for a smoke test
 
-Extra flags (for example --q 0.2 or --skip-tier2) are passed to prospect_selection_v2.py.
+Extra flags (for example --q 0.2 or --skip-two-email) are passed to prospect_selection.py.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ def run(args: list[str]) -> None:
 
 def main() -> None:
     extra = sys.argv[1:]
-    run(["prospect_selection_v2.py", *extra])
-    run(["slides/build_slides_v2.py"])
+    run(["prospect_selection.py", *extra])
+    run(["slides/build_slides.py"])
     run(["verify_numbers.py"])
     run(["make_guide.py"])
 

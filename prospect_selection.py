@@ -1,11 +1,30 @@
-"""Reproducible Hillstrom RCT analysis for budget-constrained prospect selection."""
+"""Prospect selection: cross-fitted evaluation of shortlist policies on the Hillstrom RCT.
+
+Decision: a retailer may send a women's-merchandise email to at most a share q of
+customers. Which customers should get it? Primary objective is incremental visits.
+Secondary objective is incremental spend (gross revenue).
+
+Protocol (fixed before results were inspected):
+  * Population: Womens E-Mail and No E-Mail arms, 42,693 customers.
+  * 5-fold cross-fitting, stratified on (treatment, visit). Each fold is scored by
+    models fit on the other four folds. Within each fold the top share q is selected.
+    Selections are pooled across folds and evaluated by treated-minus-control
+    differences inside the pooled shortlist.
+  * Repeated for several fold seeds. Mean and SD across repeats are reported.
+  * Canonical repeat: bootstrap intervals (customers resampled with replacement,
+    stratified by treatment, shortlists held fixed). The same draws are used for
+    every policy, so paired differences are available.
+Every number used by the slides is written to outputs/results.json.
+"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import sys
-import urllib.request
+import time
 from pathlib import Path
 
 import matplotlib
@@ -17,9 +36,8 @@ import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.metrics import brier_score_loss
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import OneHotEncoder
-
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA = ROOT / "data" / "hillstrom.csv"
@@ -28,257 +46,507 @@ DATA_URL = (
     "http://www.minethatdata.com/"
     "Kevin_Hillstrom_MineThatData_E-MailAnalytics_DataMiningChallenge_2008.03.20.csv"
 )
+EXPECTED_MD5 = "ffe6755924525e9758ea1ada1cf8866f"
 NUMERIC_FEATURES = ["recency", "history", "mens", "womens", "newbie"]
 CATEGORICAL_FEATURES = ["history_segment", "zip_code", "channel"]
 FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
-REQUIRED_COLUMNS = {
-    *FEATURES,
-    "segment",
-    "visit",
-    "conversion",
-    "spend",
+MODEL_SEED = 42  # fixed model seed everywhere
+
+# Hillstrom's challenge question: the best 10,000 of 64,000 customers.
+DEFAULT_Q = 10000 / 64000
+SPLIT_K = 1500
+SPLIT_TEST_N = 12808
+SPLIT_Q = SPLIT_K / SPLIT_TEST_N
+
+POLICIES = {
+    "random": "Random",
+    "rfm": "RFM (history)",
+    "rule_womens": "Rule: women's buyers",
+    "rule_womens_history": "Rule: women's buyers by history",
+    "response": "Response model",
+    "t_learner": "T-learner",
+    "x_learner": "X-learner",
+    "calibrated_ev": "Calibrated EV (appendix)",
 }
-METHODS = [
-    ("Random", "Random selection"),
-    ("RFM", "RFM history"),
-    ("Calibrated EV", "Calibrated expected value"),
-    ("X-learner", "X-learner uplift"),
-]
-NAVY = "#10233F"
-BLUE = "#3B82F6"
-TEAL = "#12B8A6"
-ORANGE = "#F59E0B"
-MUTED = "#65758B"
+MAIN_POLICIES = [k for k in POLICIES if k != "calibrated_ev"]
+MODEL_POLICIES = ["response", "t_learner", "x_learner"]
+CURVE_POLICIES = ["random", "rfm", "rule_womens_history", "response", "t_learner", "x_learner"]
+Q_GRID = [round(0.05 * i, 2) for i in range(1, 11)]  # 5% .. 50%
+
+# Okabe-Ito colourblind-safe palette, plus a distinct marker per policy.
+STYLE = {
+    "random": ("#999999", "o"),
+    "rfm": ("#0072B2", "s"),
+    "rule_womens": ("#56B4E9", "v"),
+    "rule_womens_history": ("#E69F00", "D"),
+    "response": ("#CC79A7", "^"),
+    "t_learner": ("#009E73", "P"),
+    "x_learner": ("#D55E00", "X"),
+    "calibrated_ev": ("#000000", "*"),
+}
+TEXT = "#1F2937"
+plt.rcParams.update(
+    {
+        "font.size": 13,
+        "axes.titlesize": 15,
+        "axes.labelsize": 13,
+        "legend.fontsize": 11,
+        "xtick.labelsize": 12,
+        "ytick.labelsize": 12,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+    }
+)
+
+
+# --------------------------------------------------------------------------- args
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="Path to Hillstrom CSV")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--k", type=int, default=1500)
-    parser.add_argument("--unit-cost", type=float, default=5.0)
-    parser.add_argument("--bootstrap-reps", type=int, default=2000)
-    parser.add_argument("--download", action="store_true", help="Download/replace the public CSV")
-    return parser.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    p.add_argument("--q", type=float, default=DEFAULT_Q, help="Contact cap as a share of customers")
+    p.add_argument("--folds", type=int, default=5)
+    p.add_argument("--repeats", type=int, default=5, help="Number of fold seeds (0..repeats-1)")
+    p.add_argument("--canonical-seed", type=int, default=0, help="Fold seed used for intervals and exhibits")
+    p.add_argument("--bootstrap-reps", type=int, default=2000)
+    p.add_argument("--split-seeds", type=int, default=20, help="Single 70/30 splits for the single-split sensitivity check")
+    p.add_argument("--margin", type=float, default=0.5, help="Assumed gross margin on spend")
+    p.add_argument("--margin-sensitivity", type=float, nargs="*", default=[0.3, 0.6])
+    p.add_argument("--quick", action="store_true", help="Fewer repeats, splits and bootstrap draws")
+    p.add_argument("--skip-two-email", action="store_true", help="Skip the two-email extension")
+    p.add_argument("--figures-only", action="store_true",
+                   help="Redraw every figure from saved outputs in --output-dir. No models are refit.")
+    args = p.parse_args()
+    if args.quick:
+        args.repeats = min(args.repeats, 2)
+        args.bootstrap_reps = min(args.bootstrap_reps, 200)
+        args.split_seeds = min(args.split_seeds, 4)
+    if not 0 < args.q < 1:
+        raise ValueError("--q must be between 0 and 1")
+    if args.canonical_seed >= args.repeats:
+        raise ValueError("--canonical-seed must be smaller than --repeats")
+    return args
 
 
-def prepare_data(path: Path, download: bool) -> pd.DataFrame:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if download:
-        try:
-            urllib.request.urlretrieve(DATA_URL, path)
-        except Exception as exc:
-            raise RuntimeError(f"Could not download the public dataset from {DATA_URL}") from exc
+# --------------------------------------------------------------------------- data
+
+
+def md5sum(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_data(path: Path) -> pd.DataFrame:
     if not path.is_file():
-        raise FileNotFoundError(f"Dataset not found: {path}. Run with --download or provide --data.")
-
+        raise FileNotFoundError(f"Dataset not found: {path}")
     df = pd.read_csv(path)
-    missing = sorted(REQUIRED_COLUMNS.difference(df.columns))
+    needed = set(FEATURES) | {"segment", "visit", "conversion", "spend"}
+    missing = needed - set(df.columns)
     if missing:
-        raise ValueError(f"Dataset is missing required columns: {', '.join(missing)}")
-    df = df.loc[df["segment"].isin(["Womens E-Mail", "No E-Mail"])].copy()
-    df["treatment"] = (df["segment"] == "Womens E-Mail").astype("int8")
-
-    if df.empty or set(df["segment"].unique()) != {"Womens E-Mail", "No E-Mail"}:
-        raise ValueError("Both expected randomized arms must be present in the dataset.")
-    if df[FEATURES + ["visit", "conversion", "spend"]].isna().any().any():
-        raise ValueError("Selected features and outcomes must not contain missing values.")
-    for column in ("visit", "conversion"):
-        if not set(df[column].unique()).issubset({0, 1}):
-            raise ValueError(f"{column} must be a binary 0/1 outcome.")
-    if (df["spend"] < 0).any():
-        raise ValueError("Spend must be non-negative.")
-    return df.reset_index(drop=True)
+        raise ValueError(f"Missing columns: {sorted(missing)}")
+    if df[list(needed)].isna().any().any():
+        raise ValueError("Missing values in features or outcomes")
+    return df
 
 
-def make_preprocessor() -> OneHotEncoder:
-    return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+def two_arm(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.loc[df["segment"].isin(["Womens E-Mail", "No E-Mail"])].copy()
+    out["treatment"] = (out["segment"] == "Womens E-Mail").astype("int8")
+    return out.reset_index(drop=True)
 
 
-def make_classifier(seed: int) -> HistGradientBoostingClassifier:
+# --------------------------------------------------------------------------- models (fixed settings, never tuned)
+
+
+def make_classifier(seed: int = MODEL_SEED) -> HistGradientBoostingClassifier:
     return HistGradientBoostingClassifier(
-        max_iter=120,
-        max_leaf_nodes=15,
-        learning_rate=0.07,
-        l2_regularization=1.0,
-        random_state=seed,
+        max_iter=120, max_leaf_nodes=15, learning_rate=0.07, l2_regularization=1.0, random_state=seed
     )
 
 
-def covariate_balance(df: pd.DataFrame) -> pd.DataFrame:
-    """Return absolute standardized differences for numeric and one-hot features."""
-    treated = df.loc[df["treatment"] == 1]
-    control = df.loc[df["treatment"] == 0]
-    columns: dict[str, pd.Series] = {
-        column: df[column].astype(float) for column in NUMERIC_FEATURES
-    }
-    for column in CATEGORICAL_FEATURES:
-        for value in sorted(df[column].astype(str).unique()):
-            columns[f"{column}={value}"] = (df[column].astype(str) == value).astype(float)
-
-    rows = []
-    for name, values in columns.items():
-        a = values.loc[treated.index]
-        b = values.loc[control.index]
-        pooled_sd = np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
-        difference = float(a.mean() - b.mean())
-        smd = difference / pooled_sd if pooled_sd > 0 else 0.0
-        rows.append(
-            {
-                "feature": name,
-                "treated_mean": float(a.mean()),
-                "control_mean": float(b.mean()),
-                "smd": float(smd),
-                "abs_smd": abs(float(smd)),
-            }
-        )
-    balance = pd.DataFrame(rows)
-    balance["feature_field"] = balance["feature"].str.split("=", n=1).str[0]
-    return balance.sort_values("abs_smd", ascending=False).reset_index(drop=True)
+def make_regressor(seed: int) -> HistGradientBoostingRegressor:
+    return HistGradientBoostingRegressor(
+        max_iter=100, max_leaf_nodes=10, learning_rate=0.05, l2_regularization=2.0, random_state=seed
+    )
 
 
-def transform_features(encoder: OneHotEncoder, train: pd.DataFrame, test: pd.DataFrame):
-    cat_train = encoder.fit_transform(train[CATEGORICAL_FEATURES].astype(str))
-    cat_test = encoder.transform(test[CATEGORICAL_FEATURES].astype(str))
+def transform_features(train: pd.DataFrame, test: pd.DataFrame):
+    enc = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    cat_train = enc.fit_transform(train[CATEGORICAL_FEATURES].astype(str))
+    cat_test = enc.transform(test[CATEGORICAL_FEATURES].astype(str))
     x_train = np.column_stack([train[NUMERIC_FEATURES].to_numpy(dtype=float), cat_train])
     x_test = np.column_stack([test[NUMERIC_FEATURES].to_numpy(dtype=float), cat_test])
     return x_train, x_test
 
 
-def qini_curve(scores: np.ndarray, treatment: np.ndarray, outcome: np.ndarray):
-    order = np.argsort(-scores, kind="stable")
-    t = treatment[order]
-    y = outcome[order]
-    cumulative_treated = np.cumsum(t == 1)
-    cumulative_control = np.cumsum(t == 0)
-    cumulative_y_treated = np.cumsum((t == 1) & (y == 1))
-    cumulative_y_control = np.cumsum((t == 0) & (y == 1))
-    scaled_control = np.divide(
-        cumulative_y_control * cumulative_treated,
-        cumulative_control,
-        out=np.zeros(len(scores), dtype=float),
-        where=cumulative_control > 0,
-    )
-    return np.arange(1, len(scores) + 1), cumulative_y_treated - scaled_control
+def fit_and_score(train: pd.DataFrame, test: pd.DataFrame, seed: int = MODEL_SEED) -> dict[str, np.ndarray]:
+    """Fit every model on `train` only and return scores for `test` rows.
+
+    The X-learner uses isotonic-calibrated arm models for its pseudo-outcomes.
+    """
+    x_train, x_test = transform_features(train, test)
+    t = train["treatment"].to_numpy()
+    y = train["visit"].to_numpy(dtype=int)
+    xt, yt = x_train[t == 1], y[t == 1]
+    xc, yc = x_train[t == 0], y[t == 0]
+
+    # Response model and T-learner: plain HGB per arm.
+    mu1_raw = make_classifier(seed).fit(xt, yt)
+    mu0_raw = make_classifier(seed).fit(xc, yc)
+    m1 = mu1_raw.predict_proba(x_test)[:, 1]
+    m0 = mu0_raw.predict_proba(x_test)[:, 1]
+
+    # X-learner: isotonic-calibrated arm models for the pseudo-outcomes.
+    cal1 = CalibratedClassifierCV(estimator=make_classifier(seed), method="isotonic", cv=5).fit(xt, yt)
+    cal0 = CalibratedClassifierCV(estimator=make_classifier(seed), method="isotonic", cv=5).fit(xc, yc)
+    p1 = cal1.predict_proba(x_test)[:, 1]
+    d1 = yt - cal0.predict_proba(xt)[:, 1]
+    d0 = cal1.predict_proba(xc)[:, 1] - yc
+    tau1 = make_regressor(seed).fit(xt, d1)
+    tau0 = make_regressor(seed + 1).fit(xc, d0)
+    e = float(t.mean())
+    tau_x = e * tau0.predict(x_test) + (1 - e) * tau1.predict(x_test)
+
+    hist = test["history"].to_numpy(dtype=float)
+    womens = test["womens"].to_numpy(dtype=float)
+    return {
+        "rfm": hist,
+        "rule_womens": womens,
+        "rule_womens_history": womens * 1e5 + hist,  # women's buyers first, then by history
+        "response": m1,
+        "t_learner": m1 - m0,
+        "x_learner": tau_x,
+        "calibrated_ev": p1 * np.log1p(hist),
+        "_mu1_raw": m1,
+        "_mu0_raw": m0,
+        "_p1_cal": p1,
+    }
 
 
-def interval_difference(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
-    se = np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b))
-    return float((a.mean() - b.mean()) - 1.96 * se), float((a.mean() - b.mean()) + 1.96 * se)
+# --------------------------------------------------------------------------- selection and lift
 
 
-def bootstrap_difference_ci(
-    treated: np.ndarray, control: np.ndarray, reps: int, seed: int
-) -> tuple[float, float]:
+def within_group_rank(score: np.ndarray, tiebreak: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Rank 0 = best, computed separately inside each group. Ties broken by `tiebreak`."""
+    rank = np.empty(len(score), dtype=np.int64)
+    for g in np.unique(groups):
+        idx = np.flatnonzero(groups == g)
+        order = np.lexsort((tiebreak[idx], -score[idx]))
+        r = np.empty(len(idx), dtype=np.int64)
+        r[order] = np.arange(len(idx))
+        rank[idx] = r
+    return rank
+
+
+def select_mask(rank: np.ndarray, groups: np.ndarray, q: float) -> np.ndarray:
+    sizes = pd.Series(groups).map(pd.Series(groups).value_counts()).to_numpy()
+    k = np.floor(q * sizes + 0.5).astype(np.int64)
+    return rank < k
+
+
+def lift(mask: np.ndarray, t: np.ndarray, y: np.ndarray) -> float:
+    a = y[mask & (t == 1)]
+    b = y[mask & (t == 0)]
+    return float(a.mean() - b.mean())
+
+
+def cell_summary(mask: np.ndarray, t: np.ndarray, visit: np.ndarray, spend: np.ndarray) -> dict:
+    tr = mask & (t == 1)
+    co = mask & (t == 0)
+    return {
+        "n_selected": int(mask.sum()),
+        "treated_n": int(tr.sum()),
+        "control_n": int(co.sum()),
+        "treated_visit_rate": float(visit[tr].mean()),
+        "control_visit_rate": float(visit[co].mean()),
+        "visit_lift": float(visit[tr].mean() - visit[co].mean()),
+        "treated_spend": float(spend[tr].mean()),
+        "control_spend": float(spend[co].mean()),
+        "spend_lift": float(spend[tr].mean() - spend[co].mean()),
+    }
+
+
+def bootstrap_lifts(
+    masks: dict[str, np.ndarray], t: np.ndarray, visit: np.ndarray, spend: np.ndarray, reps: int, seed: int
+) -> dict[str, np.ndarray]:
+    """Return {name: array (reps, 2)} of (visit lift, spend lift) under a treatment-stratified bootstrap.
+
+    Customers are resampled with replacement within each arm. Shortlists stay fixed.
+    The same draws are used for every mask, so differences between masks are paired.
+    """
     rng = np.random.default_rng(seed)
-    boot_t = np.empty(reps, dtype=float)
-    boot_c = np.empty(reps, dtype=float)
-    batch = 250
-    start = 0
-    while start < reps:
+    n = len(t)
+    tr_idx = np.flatnonzero(t == 1)
+    co_idx = np.flatnonzero(t == 0)
+    names = list(masks)
+    out = {name: np.empty((reps, 2)) for name in names}
+    chunk_masks = 40
+    batch = 100
+    for start in range(0, reps, batch):
         size = min(batch, reps - start)
-        idx_t = rng.integers(0, len(treated), size=(size, len(treated)))
-        idx_c = rng.integers(0, len(control), size=(size, len(control)))
-        boot_t[start : start + size] = treated[idx_t].mean(axis=1)
-        boot_c[start : start + size] = control[idx_c].mean(axis=1)
-        start += size
-    delta = boot_t - boot_c
-    low, high = np.quantile(delta, [0.025, 0.975])
-    return float(low), float(high)
+        w = np.zeros((size, n), dtype=np.float32)
+        for b in range(size):
+            draw = np.concatenate(
+                [rng.choice(tr_idx, size=len(tr_idx)), rng.choice(co_idx, size=len(co_idx))]
+            )
+            w[b] = np.bincount(draw, minlength=n)
+        for c0 in range(0, len(names), chunk_masks):
+            chunk = names[c0 : c0 + chunk_masks]
+            cols = []
+            for name in chunk:
+                m = masks[name]
+                st = (m & (t == 1)).astype(np.float32)
+                sc = (m & (t == 0)).astype(np.float32)
+                cols += [st, st * visit, st * spend, sc, sc * visit, sc * spend]
+            sums = w @ np.column_stack(cols).astype(np.float32)
+            sums = sums.astype(np.float64)
+            for j, name in enumerate(chunk):
+                nt, vt, st_, nc, vc, sc_ = (sums[:, 6 * j + i] for i in range(6))
+                out[name][start : start + size, 0] = vt / nt - vc / nc
+                out[name][start : start + size, 1] = st_ / nt - sc_ / nc
+    return out
 
 
-def evaluate_shortlist(
-    scores: np.ndarray,
-    name: str,
-    test: pd.DataFrame,
-    k: int,
-    unit_cost: float,
-    bootstrap_reps: int,
-    seed: int,
-) -> tuple[dict, np.ndarray]:
-    chosen = np.argsort(-scores, kind="stable")[:k]
-    selected = test.iloc[chosen]
-    t = selected["treatment"].to_numpy()
-    treated = selected.loc[selected["treatment"] == 1]
-    control = selected.loc[selected["treatment"] == 0]
-    if min(len(treated), len(control)) < 2:
-        raise ValueError(f"{name} shortlist has too few customers in one randomized arm.")
-
-    visit_t = treated["visit"].to_numpy(dtype=float)
-    visit_c = control["visit"].to_numpy(dtype=float)
-    spend_t = treated["spend"].to_numpy(dtype=float)
-    spend_c = control["spend"].to_numpy(dtype=float)
-    visit_lift = float(visit_t.mean() - visit_c.mean())
-    spend_lift = float(spend_t.mean() - spend_c.mean())
-    spend_ci = bootstrap_difference_ci(spend_t, spend_c, bootstrap_reps, seed)
-    visit_ci = interval_difference(visit_t, visit_c)
-    return (
-        {
-            "method": name,
-            "selected_n": int(k),
-            "treated_n": int(len(treated)),
-            "control_n": int(len(control)),
-            "treated_visit_rate": float(visit_t.mean()),
-            "control_visit_rate": float(visit_c.mean()),
-            "visit_lift": visit_lift,
-            "visit_ci_low": visit_ci[0],
-            "visit_ci_high": visit_ci[1],
-            "treated_spend_per_customer": float(spend_t.mean()),
-            "control_spend_per_customer": float(spend_c.mean()),
-            "spend_lift_per_customer": spend_lift,
-            "spend_ci_low": spend_ci[0],
-            "spend_ci_high": spend_ci[1],
-            "incremental_spend": float(k * spend_lift),
-            "net_contribution": float(k * (spend_lift - unit_cost)),
-            "net_contribution_ci_low": float(k * (spend_ci[0] - unit_cost)),
-            "net_contribution_ci_high": float(k * (spend_ci[1] - unit_cost)),
-        },
-        chosen,
-    )
+def ci(draws: np.ndarray) -> tuple[float, float]:
+    lo, hi = np.quantile(draws, [0.025, 0.975])
+    return float(lo), float(hi)
 
 
-def profile_shortlists(test: pd.DataFrame, chosen: dict[str, np.ndarray]) -> pd.DataFrame:
-    profile_rows = []
-    for name, indices in chosen.items():
-        selected = test.iloc[indices]
-        profile_rows.append(
-            {
-                "method": name,
-                "n": int(len(selected)),
-                "history_mean": float(selected["history"].mean()),
-                "recency_mean_months": float(selected["recency"].mean()),
-                "womens_buyer_pct": float(selected["womens"].mean() * 100),
-                "multichannel_pct": float((selected["channel"] == "Multichannel").mean() * 100),
-            }
-        )
-    return pd.DataFrame(profile_rows)
+def qini_curve(order: np.ndarray, t: np.ndarray, y: np.ndarray) -> np.ndarray:
+    tt = t[order]
+    yy = y[order]
+    ct = np.cumsum(tt == 1)
+    cc = np.cumsum(tt == 0)
+    yt = np.cumsum((tt == 1) * yy)
+    yc = np.cumsum((tt == 0) * yy)
+    scaled = np.divide(yc * ct, cc, out=np.zeros(len(order)), where=cc > 0)
+    return np.concatenate([[0.0], yt - scaled])
 
 
-def save_calibration_plot(
-    y_true: np.ndarray, raw: np.ndarray, calibrated: np.ndarray, path: Path
-) -> None:
-    fig, ax = plt.subplots(figsize=(7.6, 5.0), dpi=180)
-    ax.plot([0, 0.35], [0, 0.35], "--", color="#94A3B8", linewidth=1.5, label="Perfect calibration")
-    for values, label, color in [
-        (raw, "Uncalibrated", BLUE),
-        (calibrated, "Isotonic", TEAL),
+# --------------------------------------------------------------------------- balance
+
+
+def covariate_balance(df: pd.DataFrame, arm_col: str = "treatment") -> pd.DataFrame:
+    treated = df.loc[df[arm_col] == 1]
+    control = df.loc[df[arm_col] == 0]
+    columns = {c: df[c].astype(float) for c in NUMERIC_FEATURES}
+    for c in CATEGORICAL_FEATURES:
+        for v in sorted(df[c].astype(str).unique()):
+            columns[f"{c}={v}"] = (df[c].astype(str) == v).astype(float)
+    rows = []
+    for name, values in columns.items():
+        a = values.loc[treated.index]
+        b = values.loc[control.index]
+        sd = np.sqrt((a.var(ddof=1) + b.var(ddof=1)) / 2)
+        smd = float((a.mean() - b.mean()) / sd) if sd > 0 else 0.0
+        rows.append({"feature": name, "treated_mean": float(a.mean()), "control_mean": float(b.mean()),
+                     "smd": smd, "abs_smd": abs(smd)})
+    out = pd.DataFrame(rows)
+    out["feature_field"] = out["feature"].str.split("=", n=1).str[0]
+    return out.sort_values("abs_smd", ascending=False).reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------- cross-fitting
+
+
+def crossfit_scores(df: pd.DataFrame, fold_seed: int, folds: int) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """Out-of-fold scores for every policy and the fold id of each row."""
+    strat = df["treatment"].astype(str) + "_" + df["visit"].astype(str)
+    skf = StratifiedKFold(n_splits=folds, shuffle=True, random_state=fold_seed)
+    n = len(df)
+    fold_id = np.empty(n, dtype=np.int64)
+    scores: dict[str, np.ndarray] = {}
+    for f, (tr, te) in enumerate(skf.split(np.zeros(n), strat)):
+        fold_id[te] = f
+        s = fit_and_score(df.iloc[tr], df.iloc[te])
+        for key, val in s.items():
+            scores.setdefault(key, np.empty(n))[te] = val
+    rng = np.random.default_rng(10_000 + fold_seed)
+    scores["random"] = rng.random(n)
+    return scores, fold_id
+
+
+def ranks_for(scores: dict[str, np.ndarray], fold_id: np.ndarray, fold_seed: int) -> dict[str, np.ndarray]:
+    tiebreak = np.random.default_rng(20_000 + fold_seed).random(len(fold_id))
+    return {p: within_group_rank(scores[p], tiebreak, fold_id) for p in POLICIES}
+
+
+# --------------------------------------------------------------------------- single 70/30 split (sensitivity check)
+
+
+def single_split(df: pd.DataFrame, seed: int, k: int) -> dict:
+    """One stratified 70/30 split, top-k of the test set by stable argsort."""
+    strat = df["treatment"].astype(str) + "_" + df["visit"].astype(str)
+    train, test = train_test_split(df, test_size=0.30, random_state=seed, stratify=strat)
+    s = fit_and_score(train, test, seed=seed)
+    s["random"] = np.random.default_rng(seed).random(len(test))
+    t = test["treatment"].to_numpy()
+    visit = test["visit"].to_numpy(dtype=float)
+    spend = test["spend"].to_numpy(dtype=float)
+    out = {}
+    for p in POLICIES:
+        chosen = np.argsort(-s[p], kind="stable")[:k]
+        mask = np.zeros(len(test), dtype=bool)
+        mask[chosen] = True
+        out[p] = cell_summary(mask, t, visit, spend)
+    yt = visit[t == 1]
+    cal = {"brier_uncalibrated": float(brier_score_loss(yt, s["_mu1_raw"][t == 1])),
+           "brier_isotonic": float(brier_score_loss(yt, s["_p1_cal"][t == 1]))}
+    return {"test_n": int(len(test)), "k": k, "policies": out, "calibration": cal}
+
+
+# --------------------------------------------------------------------------- profiles
+
+
+def profile(df: pd.DataFrame, mask: np.ndarray) -> dict:
+    sel = df.loc[mask]
+    return {
+        "history_mean": float(sel["history"].mean()),
+        "recency_mean": float(sel["recency"].mean()),
+        "womens_buyer_pct": float(100 * sel["womens"].mean()),
+        "mens_buyer_pct": float(100 * sel["mens"].mean()),
+        "both_buyer_pct": float(100 * ((sel["mens"] == 1) & (sel["womens"] == 1)).mean()),
+        "newbie_pct": float(100 * sel["newbie"].mean()),
+        "web_pct": float(100 * (sel["channel"] == "Web").mean()),
+        "phone_pct": float(100 * (sel["channel"] == "Phone").mean()),
+        "multichannel_pct": float(100 * (sel["channel"] == "Multichannel").mean()),
+    }
+
+
+# --------------------------------------------------------------------------- figures
+
+
+def save_curves(curves: dict, path: Path, cap: float) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.2), dpi=170)
+    for ax, metric, ylab in [
+        (axes[0], "visit", "Visit lift in shortlist (percentage points)"),
+        (axes[1], "spend", "Spend lift per selected customer ($)"),
     ]:
-        observed, predicted = calibration_curve(
-            y_true, values, n_bins=10, strategy="quantile"
+        for p in CURVE_POLICIES:
+            c, mk = STYLE[p]
+            qs = np.array(curves["q_grid"]) * 100
+            est = np.array(curves[p][metric])
+            lo = np.array(curves[p][f"{metric}_lo"])
+            hi = np.array(curves[p][f"{metric}_hi"])
+            scale = 100 if metric == "visit" else 1
+            ls = "--" if p == "random" else "-"
+            ax.plot(qs, est * scale, ls, color=c, marker=mk, markersize=6, linewidth=2, label=POLICIES[p])
+            if p in ("rule_womens_history", "x_learner", "rfm"):
+                ax.fill_between(qs, lo * scale, hi * scale, color=c, alpha=0.13, linewidth=0)
+        ax.axvline(cap * 100, color=TEXT, linestyle=":", linewidth=1.6)
+        ax.text(cap * 100 + 0.6, ax.get_ylim()[1] * 0.97, f"cap {cap:.1%}", va="top", fontsize=11, color=TEXT)
+        ax.axhline(0, color="#9CA3AF", linewidth=0.8)
+        ax.set_xlabel("Share of customers contacted, q (%)")
+        ax.set_ylabel(ylab)
+        ax.grid(alpha=0.2)
+    axes[0].set_title("Incremental visits (primary)", loc="left", weight="bold")
+    axes[1].set_title("Incremental spend (secondary)", loc="left", weight="bold")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=6, frameon=False, bbox_to_anchor=(0.5, -0.02))
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def save_qini(qini: dict, path: Path, cap: float) -> None:
+    fig, ax = plt.subplots(figsize=(11, 5.0), dpi=170)
+    x = np.array(qini["x"])
+    for p in CURVE_POLICIES:
+        c, _ = STYLE[p]
+        ls = "--" if p == "random" else "-"
+        ax.plot(x * 100, qini[p], ls, color=c, linewidth=2.2, label=POLICIES[p])
+    ax.axvline(cap * 100, color=TEXT, linestyle=":", linewidth=1.6, label=f"Cap q = {cap:.1%}")
+    ax.axhline(0, color="#9CA3AF", linewidth=0.8)
+    ax.set_xlabel("Share of customers targeted (%), ranked by out-of-fold score")
+    ax.set_ylabel("Cumulative incremental visits")
+    ax.set_title("Qini curves, cross-fitted, canonical repeat", loc="left", weight="bold")
+    ax.grid(alpha=0.2)
+    ax.legend(frameon=False, ncol=2, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def save_tradeoff(at_cap: dict, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(11.5, 6.0), dpi=170)
+    for p in MAIN_POLICIES:
+        r = at_cap[p]
+        c, mk = STYLE[p]
+        ax.errorbar(
+            100 * r["visit_lift"], r["spend_lift"],
+            xerr=[[100 * (r["visit_lift"] - r["visit_ci"][0])], [100 * (r["visit_ci"][1] - r["visit_lift"])]],
+            yerr=[[r["spend_lift"] - r["spend_ci"][0]], [r["spend_ci"][1] - r["spend_lift"]]],
+            fmt=mk, color=c, markersize=11, elinewidth=1.4, capsize=3, alpha=0.9, label=POLICIES[p],
         )
-        brier = brier_score_loss(y_true, values)
-        ax.plot(
-            predicted,
-            observed,
-            marker="o",
-            linewidth=2.2,
-            markersize=5,
-            color=color,
-            label=f"{label} · Brier {brier:.4f}",
-        )
-    ax.set(xlim=(0, 0.35), ylim=(0, 0.35), xlabel="Mean predicted visit probability", ylabel="Observed visit rate")
-    ax.set_title("Probability calibration · treated holdout", loc="left", color=NAVY, weight="bold", pad=12)
+    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0), markerscale=0.9)
+    ax.axhline(0, color="#9CA3AF", linewidth=0.8)
+    ax.set_xlabel("Visit lift in shortlist (percentage points)")
+    ax.set_ylabel("Spend lift per selected customer ($)")
+    ax.set_title("Visits vs spend at the cap, 95% bootstrap intervals", loc="left", weight="bold")
+    ax.grid(alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def save_split_sensitivity(split: dict, split_seed: int, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(10, 5.4), dpi=170)
+    pols = ["rfm", "rule_womens_history", "response", "t_learner", "x_learner"]
+    for i, p in enumerate(pols):
+        vals = 100 * np.array(split["visit_lift"][p])
+        c, mk = STYLE[p]
+        jitter = np.linspace(-0.18, 0.18, len(vals))
+        ax.scatter(np.full(len(vals), i) + jitter, vals, color=c, marker=mk, s=45, alpha=0.8)
+        j = split["seeds"].index(split_seed) if split_seed in split["seeds"] else None
+        rest = np.delete(vals, j) if j is not None else vals
+        ax.hlines(rest.mean(), i - 0.3, i + 0.3, color=TEXT, linewidth=2)
+        if j is not None:
+            ax.scatter([i + jitter[j]], [vals[j]], s=180, facecolors="none", edgecolors=TEXT, linewidths=1.8)
+    short = {"rfm": "RFM", "rule_womens_history": "Rule: women's\nbuyers by history", "response": "Response\nmodel",
+             "t_learner": "T-learner", "x_learner": "X-learner"}
+    ax.set_xticks(range(len(pols)), [short[p] for p in pols])
+    ax.set_ylabel("Visit lift in top 1,500 (pp)")
+    ax.set_title(f"Single 70/30 split evaluation on {len(split['seeds'])} different 70/30 splits (circle = seed {split_seed}, bar = mean of others)",
+                 loc="left", weight="bold")
+    ax.grid(axis="y", alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def save_balance(balance: pd.DataFrame, path: Path) -> None:
+    rows = []
+    for field, g in balance.groupby("feature_field", sort=True):
+        r = g.loc[g["abs_smd"].idxmax()]
+        rows.append({"feature": field, "smd": r["smd"], "abs_smd": r["abs_smd"]})
+    sel = pd.DataFrame(rows).sort_values("smd")
+    fig, ax = plt.subplots(figsize=(7.5, 4.2), dpi=170)
+    ax.barh(sel["feature"], sel["smd"], color=["#0072B2" if v < 0.1 else "#D55E00" for v in sel["abs_smd"]], height=0.65)
+    for v in (-0.1, 0.1):
+        ax.axvline(v, color="#6B7280", linestyle="--", linewidth=1)
+    ax.axvline(0, color="#374151", linewidth=0.8)
+    ax.set_xlim(-0.12, 0.12)
+    ax.set_xlabel("Largest standardised mean difference per field")
+    ax.set_title("Pre-campaign balance: women's email vs no email", loc="left", weight="bold")
+    ax.grid(axis="x", alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+
+
+def save_calibration(y: np.ndarray, raw: np.ndarray, cal: np.ndarray, path: Path) -> None:
+    fig, ax = plt.subplots(figsize=(7.2, 5.0), dpi=170)
+    ax.plot([0, 0.4], [0, 0.4], "--", color="#9CA3AF", label="Perfect calibration")
+    for vals, label, c, mk in [(raw, "Single HGB model", "#0072B2", "o"), (cal, "Isotonic, 5-model average", "#D55E00", "s")]:
+        obs, pred = calibration_curve(y, vals, n_bins=10, strategy="quantile")
+        ax.plot(pred, obs, marker=mk, color=c, linewidth=2, label=f"{label} (Brier {brier_score_loss(y, vals):.5f})")
+    ax.set(xlim=(0, 0.4), ylim=(0, 0.4), xlabel="Mean predicted visit probability", ylabel="Observed visit rate")
+    ax.set_title("Calibration, treated customers, out-of-fold", loc="left", weight="bold")
     ax.grid(alpha=0.2)
     ax.legend(frameon=False, loc="upper left")
     fig.tight_layout()
@@ -286,246 +554,564 @@ def save_calibration_plot(
     plt.close(fig)
 
 
-def save_qini_plot(
-    scores: dict[str, np.ndarray],
-    treatment: np.ndarray,
-    outcome: np.ndarray,
-    k: int,
-    path: Path,
-) -> None:
-    fig, ax = plt.subplots(figsize=(10.2, 4.7), dpi=180)
-    colors = {"RFM history": MUTED, "Calibrated EV": BLUE, "X-learner uplift": TEAL}
-    for label, score in scores.items():
-        xs, ys = qini_curve(score, treatment, outcome)
-        ax.plot(xs, ys, linewidth=2.2, color=colors[label], label=label)
-    xs_random, ys_random = qini_curve(
-        np.random.default_rng(42).random(len(treatment)), treatment, outcome
-    )
-    ax.plot(
-        [0, len(treatment)],
-        [0, ys_random[-1]],
-        linestyle="--",
-        linewidth=1.6,
-        color="#9AA7B7",
-        label="Random-targeting reference",
-    )
-    ax.axvline(k, color=ORANGE, linestyle=":", linewidth=2, label=f"Budget cap · K={k:,}")
-    ax.axhline(0, color="#D8DEE8", linewidth=0.8)
-    ax.set(xlabel="Customers targeted (sorted by training-only score)", ylabel="Cumulative incremental visits")
-    ax.set_title("Ranking quality across campaign depth", loc="left", color=NAVY, weight="bold", pad=12)
-    ax.grid(alpha=0.18)
-    ax.legend(frameon=False, ncol=2, loc="upper left")
+# --------------------------------------------------------------------------- main analysis
+
+
+def run_main(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
+    df = two_arm(df_all)
+    n = len(df)
+    t = df["treatment"].to_numpy()
+    visit = df["visit"].to_numpy(dtype=float)
+    spend = df["spend"].to_numpy(dtype=float)
+    q = args.q
+
+    balance = covariate_balance(df)
+    balance.to_csv(out / "covariate_balance.csv", index=False)
+    by_field = balance.groupby("feature_field")["abs_smd"].max()
+    save_balance(balance, out / "balance.png")
+
+    results["data"].update({
+        "two_arm_n": int(n),
+        "treated_n": int(t.sum()),
+        "control_n": int(n - t.sum()),
+        "overall": {
+            "treated_visit_rate": float(visit[t == 1].mean()),
+            "control_visit_rate": float(visit[t == 0].mean()),
+            "visit_lift": float(visit[t == 1].mean() - visit[t == 0].mean()),
+            "treated_spend": float(spend[t == 1].mean()),
+            "control_spend": float(spend[t == 0].mean()),
+            "spend_lift": float(spend[t == 1].mean() - spend[t == 0].mean()),
+            "share_zero_spend": float((spend == 0).mean()),
+            "visit_rate_all": float(visit.mean()),
+            "conversion_rate_all": float(df["conversion"].mean()),
+            "visits_per_conversion": float(visit.mean() / df["conversion"].mean()),
+            "max_spend": float(spend.max()),
+        },
+        "balance": {
+            "max_abs_smd": float(by_field.max()),
+            "fields": int(len(by_field)),
+            "fields_under_010": int((by_field < 0.10).sum()),
+        },
+    })
+
+    # ---- repeated cross-fitting
+    repeat_lifts = {p: {"visit": [], "spend": [], "visit_small": [], "spend_small": []} for p in POLICIES}
+    canonical = None
+    for rep in range(args.repeats):
+        t0 = time.time()
+        scores, fold_id = crossfit_scores(df, rep, args.folds)
+        ranks = ranks_for(scores, fold_id, rep)
+        for p in POLICIES:
+            m = select_mask(ranks[p], fold_id, q)
+            m_small = select_mask(ranks[p], fold_id, SPLIT_Q)
+            repeat_lifts[p]["visit"].append(lift(m, t, visit))
+            repeat_lifts[p]["spend"].append(lift(m, t, spend))
+            repeat_lifts[p]["visit_small"].append(lift(m_small, t, visit))
+            repeat_lifts[p]["spend_small"].append(lift(m_small, t, spend))
+        if rep == args.canonical_seed:
+            canonical = (scores, fold_id, ranks)
+        print(f"  cross-fit repeat {rep} done in {time.time() - t0:.0f}s", flush=True)
+
+    scores, fold_id, ranks = canonical
+    masks = {p: select_mask(ranks[p], fold_id, q) for p in POLICIES}
+    masks_small = {f"small::{p}": select_mask(ranks[p], fold_id, SPLIT_Q) for p in POLICIES}
+    masks_curve = {f"q{qq}::{p}": select_mask(ranks[p], fold_id, qq) for qq in Q_GRID for p in CURVE_POLICIES}
+    all_masks = {**masks, **masks_small, **masks_curve}
+    t0 = time.time()
+    boot = bootstrap_lifts(all_masks, t, visit, spend, args.bootstrap_reps, seed=777)
+    print(f"  bootstrap ({args.bootstrap_reps} draws) done in {time.time() - t0:.0f}s", flush=True)
+
+    at_cap = {}
+    for p in POLICIES:
+        r = cell_summary(masks[p], t, visit, spend)
+        b = boot[p]
+        r.update({
+            "visit_ci": ci(b[:, 0]), "spend_ci": ci(b[:, 1]),
+            "visit_se": float(b[:, 0].std(ddof=1)), "spend_se": float(b[:, 1].std(ddof=1)),
+            "repeat_visit_mean": float(np.mean(repeat_lifts[p]["visit"])),
+            "repeat_visit_sd": float(np.std(repeat_lifts[p]["visit"], ddof=1)) if args.repeats > 1 else 0.0,
+            "repeat_spend_mean": float(np.mean(repeat_lifts[p]["spend"])),
+            "repeat_spend_sd": float(np.std(repeat_lifts[p]["spend"], ddof=1)) if args.repeats > 1 else 0.0,
+            "repeat_visit_values": repeat_lifts[p]["visit"],
+            "repeat_spend_values": repeat_lifts[p]["spend"],
+        })
+        at_cap[p] = r
+
+    split_cap = {}
+    for p in POLICIES:
+        r = cell_summary(masks_small[f"small::{p}"], t, visit, spend)
+        b = boot[f"small::{p}"]
+        r.update({
+            "visit_ci": ci(b[:, 0]), "spend_ci": ci(b[:, 1]),
+            "repeat_visit_mean": float(np.mean(repeat_lifts[p]["visit_small"])),
+            "repeat_visit_sd": float(np.std(repeat_lifts[p]["visit_small"], ddof=1)) if args.repeats > 1 else 0.0,
+            "repeat_spend_mean": float(np.mean(repeat_lifts[p]["spend_small"])),
+            "repeat_spend_sd": float(np.std(repeat_lifts[p]["spend_small"], ddof=1)) if args.repeats > 1 else 0.0,
+        })
+        split_cap[p] = r
+
+    def paired(ref: str) -> dict:
+        res = {}
+        for p in POLICIES:
+            if p == ref:
+                continue
+            d = boot[p] - boot[ref]
+            res[p] = {
+                "visit_diff": at_cap[p]["visit_lift"] - at_cap[ref]["visit_lift"],
+                "visit_ci": ci(d[:, 0]), "visit_se": float(d[:, 0].std(ddof=1)),
+                "visit_share_draws_positive": float((d[:, 0] > 0).mean()),
+                "spend_diff": at_cap[p]["spend_lift"] - at_cap[ref]["spend_lift"],
+                "spend_ci": ci(d[:, 1]), "spend_se": float(d[:, 1].std(ddof=1)),
+                "spend_share_draws_positive": float((d[:, 1] > 0).mean()),
+            }
+        return res
+
+    diffs = {"vs_rfm": paired("rfm"), "vs_rule_womens_history": paired("rule_womens_history")}
+
+    # ---- curves
+    curves = {"q_grid": Q_GRID}
+    for p in CURVE_POLICIES:
+        c = {k: [] for k in ("visit", "visit_lo", "visit_hi", "spend", "spend_lo", "spend_hi")}
+        for qq in Q_GRID:
+            m = masks_curve[f"q{qq}::{p}"]
+            b = boot[f"q{qq}::{p}"]
+            c["visit"].append(lift(m, t, visit))
+            c["spend"].append(lift(m, t, spend))
+            lo, hi = ci(b[:, 0]); c["visit_lo"].append(lo); c["visit_hi"].append(hi)
+            lo, hi = ci(b[:, 1]); c["spend_lo"].append(lo); c["spend_hi"].append(hi)
+        curves[p] = c
+    # policies that beat the women's rule on visits at each q (point estimate)
+    curves["x_minus_rule_visit"] = [
+        curves["x_learner"]["visit"][i] - curves["rule_womens_history"]["visit"][i] for i in range(len(Q_GRID))
+    ]
+    curves["rfm_at_or_below_random_visit"] = [
+        qq for i, qq in enumerate(Q_GRID) if curves["rfm"]["visit"][i] <= curves["random"]["visit"][i]
+    ]
+    save_curves(curves, out / "uplift_at_q.png", q)
+
+    # ---- qini (pooled out-of-fold ranking by within-fold percentile)
+    sizes = pd.Series(fold_id).map(pd.Series(fold_id).value_counts()).to_numpy()
+    pct_rank = {p: (ranks[p] + 0.5) / sizes for p in POLICIES}
+    grid_idx = np.linspace(0, n, 201).astype(int)
+    qini = {"x": (grid_idx / n).tolist()}
+    for p in CURVE_POLICIES:
+        order = np.argsort(pct_rank[p], kind="stable")
+        qini[p] = qini_curve(order, t, visit)[grid_idx].tolist()
+    cap_idx = int(round(q * n))
+    qini["at_cap"] = {
+        p: float(qini_curve(np.argsort(pct_rank[p], kind="stable"), t, visit)[cap_idx]) for p in CURVE_POLICIES
+    }
+    save_qini(qini, out / "qini.png", q)
+
+    # ---- tradeoff, overlap, profiles
+    save_tradeoff(at_cap, out / "tradeoff_visit_vs_spend.png")
+    jac = {}
+    for a in POLICIES:
+        jac[a] = {}
+        for b_ in POLICIES:
+            inter = int((masks[a] & masks[b_]).sum())
+            union = int((masks[a] | masks[b_]).sum())
+            jac[a][b_] = inter / union
+    profiles = {"all_customers": profile(df, np.ones(n, dtype=bool))}
+    for p in POLICIES:
+        profiles[p] = profile(df, masks[p])
+    pd.DataFrame(profiles).T.to_csv(out / "shortlist_profiles.csv")
+    pd.DataFrame(jac).to_csv(out / "jaccard.csv")
+    # Per-customer audit file: lets anyone recompute any lift at the cap by hand.
+    audit = df[["segment", "treatment", "visit", "spend"] + FEATURES].copy()
+    audit.insert(0, "row", np.arange(n))
+    audit["fold"] = fold_id
+    for p in POLICIES:
+        audit[f"score_{p}"] = scores[p]
+        audit[f"rank_in_fold_{p}"] = ranks[p]
+        audit[f"selected_{p}"] = masks[p].astype(int)
+    audit["mu1_raw"] = scores["_mu1_raw"]
+    audit["mu0_raw"] = scores["_mu0_raw"]
+    audit["p1_isotonic"] = scores["_p1_cal"]
+    audit.to_csv(out / "canonical_scores.csv", index=False, float_format="%.17g")
+    # women's-buyer composition inside model shortlists explains the rule result
+    composition = {p: {
+        "share_womens_buyers": float(df.loc[masks[p], "womens"].mean()),
+        "share_womens_only": float(((df["womens"] == 1) & (df["mens"] == 0))[masks[p]].mean()),
+    } for p in POLICIES}
+
+    # ---- economics
+    margins = sorted(set([args.margin] + list(args.margin_sensitivity)))
+    economics = {"margins": margins, "default_margin": args.margin, "break_even": {}}
+    for p in POLICIES:
+        economics["break_even"][p] = {
+            str(mg): {
+                "est": mg * at_cap[p]["spend_lift"],
+                "lo": mg * at_cap[p]["spend_ci"][0],
+                "hi": mg * at_cap[p]["spend_ci"][1],
+            }
+            for mg in margins
+        }
+
+    # ---- sample size to separate best model from the women's rule
+    # Reported for every model. "best_model" = highest canonical visit lift.
+    best_model = max(MODEL_POLICIES, key=lambda p: at_cap[p]["visit_lift"])
+    sample_size = {"best_model": best_model,
+                   "note": "Assumes the observed difference is the true difference and SE shrinks with 1/sqrt(n).",
+                   "by_model": {}}
+    for p in MODEL_POLICIES:
+        d = diffs["vs_rule_womens_history"][p]
+        se, diff = d["visit_se"], d["visit_diff"]
+        multiplier = (2 * se / abs(diff)) ** 2 if diff != 0 else float("inf")
+        sample_size["by_model"][p] = {
+            "visit_diff": diff, "visit_se": se, "z": diff / se,
+            "multiplier_for_2se": multiplier, "customers_needed_two_arm": multiplier * n,
+        }
+
+    # ---- calibration and R squared (pooled out-of-fold, canonical repeat)
+    yt = visit[t == 1]
+    brier_raw = float(brier_score_loss(yt, scores["_mu1_raw"][t == 1]))
+    brier_cal = float(brier_score_loss(yt, scores["_p1_cal"][t == 1]))
+    save_calibration(yt, scores["_mu1_raw"][t == 1], scores["_p1_cal"][t == 1], out / "calibration.png")
+    pred_arm = np.where(t == 1, scores["_mu1_raw"], scores["_mu0_raw"])
+    r2_visit = float(1 - np.mean((visit - pred_arm) ** 2) / np.var(visit))
+    r2_by_arm = {
+        "treated": float(1 - np.mean((yt - scores["_mu1_raw"][t == 1]) ** 2) / np.var(yt)),
+        "control": float(1 - np.mean((visit[t == 0] - scores["_mu0_raw"][t == 0]) ** 2) / np.var(visit[t == 0])),
+    }
+
+    # ---- single 70/30 split (seed 42, top 1,500) and split sensitivity
+    t0 = time.time()
+    single = single_split(df, 42, SPLIT_K)
+    seeds = list(range(args.split_seeds))
+    if 42 not in seeds:
+        seeds.append(42)
+    split = {"seeds": seeds, "visit_lift": {p: [] for p in POLICIES}, "spend_lift": {p: [] for p in POLICIES}}
+    for s in seeds:
+        res = single if s == 42 else single_split(df, s, SPLIT_K)
+        for p in POLICIES:
+            split["visit_lift"][p].append(res["policies"][p]["visit_lift"])
+            split["spend_lift"][p].append(res["policies"][p]["spend_lift"])
+    others = [i for i, s in enumerate(seeds) if s != 42]
+    xv = np.array(split["visit_lift"]["x_learner"])
+    split["summary"] = {}
+    for p in POLICIES:
+        v = np.array(split["visit_lift"][p])[others]
+        sp = np.array(split["spend_lift"][p])[others]
+        split["summary"][p] = {"visit_mean": float(v.mean()), "visit_min": float(v.min()), "visit_max": float(v.max()),
+                               "spend_mean": float(sp.mean()), "spend_min": float(sp.min()), "spend_max": float(sp.max())}
+    split["seed42_x_learner_rank"] = int(1 + (xv[others] > xv[seeds.index(42)]).sum())
+    split["n_other_seeds"] = len(others)
+    best_spend = [max(MAIN_POLICIES, key=lambda p: split["spend_lift"][p][i]) for i in others]
+    best_visit = [max(MAIN_POLICIES, key=lambda p: split["visit_lift"][p][i]) for i in others]
+    split["best_spend_counts"] = {p: best_spend.count(p) for p in MAIN_POLICIES}
+    split["best_visit_counts"] = {p: best_visit.count(p) for p in MAIN_POLICIES}
+    x_vs_rfm = [split["visit_lift"]["x_learner"][i] > split["visit_lift"]["rfm"][i] for i in others]
+    x_vs_rule = [split["visit_lift"]["x_learner"][i] > split["visit_lift"]["rule_womens_history"][i] for i in others]
+    split["x_beats_rfm_visit_count"] = int(sum(x_vs_rfm))
+    split["x_beats_rule_visit_count"] = int(sum(x_vs_rule))
+    save_split_sensitivity(split, 42, out / "split_sensitivity.png")
+    print(f"  seed-42 split and {len(others)} other splits done in {time.time() - t0:.0f}s", flush=True)
+
+    # ---- tables
+    rows = []
+    for p in POLICIES:
+        r = at_cap[p]
+        rows.append({
+            "policy": POLICIES[p], "key": p, "n_selected": r["n_selected"], "treated_n": r["treated_n"],
+            "control_n": r["control_n"], "visit_lift": r["visit_lift"], "visit_ci_low": r["visit_ci"][0],
+            "visit_ci_high": r["visit_ci"][1], "spend_lift": r["spend_lift"], "spend_ci_low": r["spend_ci"][0],
+            "spend_ci_high": r["spend_ci"][1], "repeat_visit_mean": r["repeat_visit_mean"],
+            "repeat_visit_sd": r["repeat_visit_sd"], "repeat_spend_mean": r["repeat_spend_mean"],
+            "repeat_spend_sd": r["repeat_spend_sd"],
+            f"break_even_margin_{args.margin}": economics["break_even"][p][str(args.margin)]["est"],
+        })
+    pd.DataFrame(rows).to_csv(out / "shortlist_metrics_at_cap.csv", index=False)
+    drows = []
+    for ref, block in diffs.items():
+        for p, d in block.items():
+            drows.append({"reference": ref, "policy": p, **{k: (v if not isinstance(v, tuple) else None) for k, v in d.items()},
+                          "visit_ci_low": d["visit_ci"][0], "visit_ci_high": d["visit_ci"][1],
+                          "spend_ci_low": d["spend_ci"][0], "spend_ci_high": d["spend_ci"][1]})
+    pd.DataFrame(drows).drop(columns=["visit_ci", "spend_ci"]).to_csv(out / "paired_differences.csv", index=False)
+    pd.DataFrame([{"policy": p, **{k: v for k, v in r.items() if not isinstance(v, (list, tuple))},
+                   "visit_ci_low": r["visit_ci"][0], "visit_ci_high": r["visit_ci"][1],
+                   "spend_ci_low": r["spend_ci"][0], "spend_ci_high": r["spend_ci"][1]}
+                  for p, r in split_cap.items()]).to_csv(out / "shortlist_metrics_single_split_cap.csv", index=False)
+    pd.DataFrame([{"policy": p, **r} for p, r in single["policies"].items()]).to_csv(
+        out / "single_split_seed42.csv", index=False)
+    pd.DataFrame({"seed": seeds, **{f"{p}_visit": split["visit_lift"][p] for p in POLICIES},
+                  **{f"{p}_spend": split["spend_lift"][p] for p in POLICIES}}).to_csv(
+        out / "split_sensitivity.csv", index=False)
+    curve_rows = []
+    for p in CURVE_POLICIES:
+        for i, qq in enumerate(Q_GRID):
+            curve_rows.append({"policy": p, "q": qq, **{k: curves[p][k][i] for k in curves[p]}})
+    pd.DataFrame(curve_rows).to_csv(out / "uplift_at_q.csv", index=False)
+
+    results["design"].update({
+        "q": q,
+        "q_source": "Hillstrom challenge question: best 10,000 of 64,000 customers",
+        "folds": args.folds,
+        "repeats": args.repeats,
+        "fold_seeds": list(range(args.repeats)),
+        "canonical_seed": args.canonical_seed,
+        "selected_n_at_cap": int(masks["random"].sum()),
+        "single_split_q": SPLIT_Q,
+        "single_split_k": SPLIT_K,
+        "single_split_test_n": SPLIT_TEST_N,
+        "selected_n_at_single_split_cap": int(masks_small["small::random"].sum()),
+        "bootstrap_reps": args.bootstrap_reps,
+        "bootstrap_scheme": "Customers resampled with replacement within each arm. Shortlists held fixed. Same draws for all policies.",
+        "features": FEATURES,
+        "model_seed": MODEL_SEED,
+        "policies": POLICIES,
+    })
+    results["crossfit"] = {
+        "at_cap": at_cap,
+        "single_split_cap": split_cap,
+        "diffs": diffs,
+        "curves": curves,
+        "qini_at_cap": qini["at_cap"],
+        "qini_curves": {k: v for k, v in qini.items() if k != "at_cap"},
+        "jaccard": jac,
+        "profiles": profiles,
+        "composition": composition,
+        "economics": economics,
+        "sample_size": sample_size,
+        "calibration": {"brier_single_model": brier_raw, "brier_isotonic_5model": brier_cal,
+                        "note": "Isotonic result averages 5 calibrated fold models. It mixes calibration with averaging."},
+        "r2_visit_out_of_fold": r2_visit,
+        "r2_visit_by_arm": r2_by_arm,
+    }
+    results["single_split"] = single
+    results["split_sensitivity"] = split
+
+
+# --------------------------------------------------------------------------- two-email extension
+
+ARMS = {"none": "No E-Mail", "womens": "Womens E-Mail", "mens": "Mens E-Mail"}
+
+
+def run_two_email(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
+    """Two-email decision on all 64,000 customers, evaluated by inverse-probability weighting."""
+    df = df_all.copy().reset_index(drop=True)
+    inv = {v: k for k, v in ARMS.items()}
+    arm = df["segment"].map(inv).to_numpy()
+    n = len(df)
+    visit = df["visit"].to_numpy(dtype=float)
+    spend = df["spend"].to_numpy(dtype=float)
+    shares = {a: float((arm == a).mean()) for a in ARMS}
+    q = args.q
+
+    # cross-fitted per-arm visit models (T-learner style), canonical fold seed
+    strat = df["segment"] + "_" + df["visit"].astype(str)
+    skf = StratifiedKFold(n_splits=args.folds, shuffle=True, random_state=args.canonical_seed)
+    fold_id = np.empty(n, dtype=np.int64)
+    mu = {a: np.empty(n) for a in ARMS}
+    for f, (tr, te) in enumerate(skf.split(np.zeros(n), strat)):
+        fold_id[te] = f
+        x_tr, x_te = transform_features(df.iloc[tr], df.iloc[te])
+        arm_tr = arm[tr]
+        for a in ARMS:
+            m = make_classifier().fit(x_tr[arm_tr == a], visit[tr][arm_tr == a].astype(int))
+            mu[a][te] = m.predict_proba(x_te)[:, 1]
+    up_w = mu["womens"] - mu["none"]
+    up_m = mu["mens"] - mu["none"]
+    tiebreak = np.random.default_rng(30_000).random(n)
+    hist = df["history"].to_numpy(dtype=float)
+    mens_buyer = df["mens"].to_numpy() == 1
+
+    # Each policy: (score for ranking, email assigned to a selected customer)
+    best_email = np.where(up_m > up_w, "mens", "womens")
+    rule_email = np.where(mens_buyer, "mens", "womens")  # past men's buyers (including both-category buyers)
+    policies = {
+        "uplift_womens": (up_w, np.full(n, "womens")),
+        "uplift_mens": (up_m, np.full(n, "mens")),
+        "uplift_best_email": (np.maximum(up_w, up_m), best_email),
+        "rule_buyer_category": (hist, rule_email),
+        "random_womens": (np.random.default_rng(31_000).random(n), np.full(n, "womens")),
+        "random_mens": (np.random.default_rng(32_000).random(n), np.full(n, "mens")),
+    }
+    labels = {
+        "uplift_womens": "Uplift model, women's email only",
+        "uplift_mens": "Uplift model, men's email only",
+        "uplift_best_email": "Uplift model, best email per customer",
+        "rule_buyer_category": "Rule: men's buyers get men's email, others women's, by history",
+        "random_womens": "Random, women's email",
+        "random_mens": "Random, men's email",
+    }
+    assign = {}
+    for p, (score, email) in policies.items():
+        rank = within_group_rank(score, tiebreak, fold_id)
+        sel = select_mask(rank, fold_id, q)
+        a = np.where(sel, email, "none")
+        assign[p] = a
+    sel_share = {p: float((assign[p] != "none").mean()) for p in policies}
+    prop = np.array([shares[a] for a in arm])
+
+    def ipw_value(a_pol: np.ndarray, w: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Hajek IPW estimate of mean outcome under policy, normalised per contacted customer vs no email.
+
+        w has shape (B, n) of bootstrap counts (or a single row of ones).
+        """
+        match = (a_pol == arm).astype(float) / prop
+        none = (arm == "none").astype(float) / shares["none"]
+        v_pol = (w @ (match * y)) / (w @ match)
+        v_none = (w @ (none * y)) / (w @ none)
+        contacted = (a_pol != "none").mean()
+        return (v_pol - v_none) / contacted
+
+    ones = np.ones((1, n))
+    point = {p: {"visit": float(ipw_value(assign[p], ones, visit)[0]),
+                 "spend": float(ipw_value(assign[p], ones, spend)[0])} for p in policies}
+
+    reps = args.bootstrap_reps
+    rng = np.random.default_rng(888)
+    idx_by_arm = {a: np.flatnonzero(arm == a) for a in ARMS}
+    draws = {p: np.empty((reps, 2)) for p in policies}
+    batch = 100
+    for s0 in range(0, reps, batch):
+        size = min(batch, reps - s0)
+        w = np.zeros((size, n))
+        for b in range(size):
+            d = np.concatenate([rng.choice(ix, size=len(ix)) for ix in idx_by_arm.values()])
+            w[b] = np.bincount(d, minlength=n)
+        for p in policies:
+            draws[p][s0 : s0 + size, 0] = ipw_value(assign[p], w, visit)
+            draws[p][s0 : s0 + size, 1] = ipw_value(assign[p], w, spend)
+    summary = {}
+    for p in policies:
+        summary[p] = {
+            "label": labels[p],
+            "visit": point[p]["visit"], "visit_ci": ci(draws[p][:, 0]),
+            "spend": point[p]["spend"], "spend_ci": ci(draws[p][:, 1]),
+            "selected_share": sel_share[p],
+            "share_sent_mens": float((assign[p] == "mens").mean() / max(sel_share[p], 1e-12)),
+        }
+    refs = ["uplift_womens", "rule_buyer_category", "random_mens"]
+    diffs = {}
+    for ref in refs:
+        diffs[f"vs_{ref}"] = {}
+        for p in policies:
+            if p == ref:
+                continue
+            d = draws[p] - draws[ref]
+            diffs[f"vs_{ref}"][p] = {
+                "visit_diff": point[p]["visit"] - point[ref]["visit"], "visit_ci": ci(d[:, 0]),
+                "spend_diff": point[p]["spend"] - point[ref]["spend"], "spend_ci": ci(d[:, 1]),
+            }
+    # women's-email shortlist from the main analysis framing, but evaluated on 64,000 with IPW, as a consistency check
+    pd.DataFrame([{"policy": p, **{k: v for k, v in s.items() if not isinstance(v, tuple)},
+                   "visit_ci_low": s["visit_ci"][0], "visit_ci_high": s["visit_ci"][1],
+                   "spend_ci_low": s["spend_ci"][0], "spend_ci_high": s["spend_ci"][1]}
+                  for p, s in summary.items()]).to_csv(out / "two_email_policies.csv", index=False)
+    save_two_email(summary, out / "two_email.png")
+    results["two_email"] = {
+        "n": int(n),
+        "arm_shares": shares,
+        "q": q,
+        "fold_seed": args.canonical_seed,
+        "estimator": "Hajek IPW with empirical arm shares. Incremental outcome per contacted customer relative to sending no email.",
+        "policies": summary,
+        "diffs": diffs,
+        "share_customers_men_better": float((up_m > up_w).mean()),
+    }
+
+
+def save_two_email(summary: dict, path: Path) -> None:
+    order = ["random_womens", "random_mens", "uplift_womens", "rule_buyer_category", "uplift_best_email", "uplift_mens"]
+    short = {
+        "random_womens": "Random, women's email",
+        "random_mens": "Random, men's email",
+        "uplift_womens": "Uplift, women's only",
+        "uplift_mens": "Uplift, men's only",
+        "uplift_best_email": "Uplift, best email each",
+        "rule_buyer_category": "Rule: buyer category",
+    }
+    colors = {"random_womens": "#999999", "random_mens": "#BBBBBB", "uplift_womens": "#D55E00",
+              "uplift_mens": "#0072B2", "uplift_best_email": "#009E73", "rule_buyer_category": "#E69F00"}
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.8), dpi=170)
+    for ax, metric, scale, lab in [(axes[0], "visit", 100, "Incremental visits per contacted customer (pp)"),
+                                   (axes[1], "spend", 1, "Incremental spend per contacted customer ($)")]:
+        for i, p in enumerate(order):
+            s = summary[p]
+            est = s[metric] * scale
+            lo, hi = s[f"{metric}_ci"][0] * scale, s[f"{metric}_ci"][1] * scale
+            ax.errorbar(est, i, xerr=[[est - lo], [hi - est]], fmt="o", color=colors[p], markersize=9, capsize=3, elinewidth=1.6)
+        ax.set_yticks(range(len(order)), [short[p] for p in order])
+        ax.axvline(0, color="#9CA3AF", linewidth=0.8)
+        ax.set_xlabel(lab)
+        ax.grid(axis="x", alpha=0.2)
+    axes[1].set_yticklabels([])
+    axes[0].set_title("Two-email decision, all 64,000, IPW, 95% intervals", loc="left", weight="bold")
     fig.tight_layout()
     fig.savefig(path, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 
-def save_balance_plot(balance: pd.DataFrame, path: Path) -> None:
-    group_rows = []
-    for _, group in balance.groupby("feature_field", sort=True):
-        row = group.loc[group["abs_smd"].idxmax()]
-        group_rows.append({"feature": row["feature_field"], "smd": row["smd"], "abs_smd": row["abs_smd"]})
-    selected = pd.DataFrame(group_rows).sort_values("smd")
-    fig, ax = plt.subplots(figsize=(7.5, 4.1), dpi=180)
-    colors = [TEAL if value < 0.1 else ORANGE for value in selected["abs_smd"]]
-    ax.barh(selected["feature"], selected["smd"], color=colors, height=0.68)
-    ax.axvline(0, color="#64748B", linewidth=0.8)
-    ax.axvline(-0.1, color="#94A3B8", linewidth=1, linestyle="--")
-    ax.axvline(0.1, color="#94A3B8", linewidth=1, linestyle="--", label="±0.10 reference")
-    ax.set_xlabel("Standardized mean difference · treatment minus control")
-    ax.set_title("Pre-campaign covariate balance", loc="left", color=NAVY, weight="bold", pad=10)
-    ax.grid(axis="x", alpha=0.16)
-    ax.legend(frameon=False, loc="lower right")
-    fig.tight_layout()
-    fig.savefig(path, bbox_inches="tight", facecolor="white")
-    plt.close(fig)
+# --------------------------------------------------------------------------- entry
+
+
+def redraw_figures(out: Path) -> None:
+    """Rebuild all figures from results.json and the saved CSVs. Takes seconds."""
+    r = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    cf = r["crossfit"]
+    q = r["design"]["q"]
+    save_balance(pd.read_csv(out / "covariate_balance.csv"), out / "balance.png")
+    save_curves(cf["curves"], out / "uplift_at_q.png", q)
+    save_qini(cf["qini_curves"], out / "qini.png", q)
+    at_cap = {p: {**v, "visit_ci": tuple(v["visit_ci"]), "spend_ci": tuple(v["spend_ci"])} for p, v in cf["at_cap"].items()}
+    save_tradeoff(at_cap, out / "tradeoff_visit_vs_spend.png")
+    save_split_sensitivity(r["split_sensitivity"], 42, out / "split_sensitivity.png")
+    audit = pd.read_csv(out / "canonical_scores.csv")
+    tr = audit["treatment"] == 1
+    save_calibration(audit.loc[tr, "visit"].to_numpy(), audit.loc[tr, "mu1_raw"].to_numpy(),
+                     audit.loc[tr, "p1_isotonic"].to_numpy(), out / "calibration.png")
+    if "two_email" in r:
+        save_two_email(r["two_email"]["policies"], out / "two_email.png")
+    print(f"Redrew figures in {out}")
 
 
 def main() -> None:
     args = parse_args()
-    if args.k <= 0 or args.bootstrap_reps < 100 or args.unit_cost < 0:
-        raise ValueError("--k must be positive, --bootstrap-reps at least 100, and --unit-cost non-negative.")
-    output = args.output_dir.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-
-    df = prepare_data(args.data.resolve(), args.download)
-    if args.k >= len(df):
-        raise ValueError(f"--k must be smaller than the two-arm cohort size ({len(df):,}).")
-    balance = covariate_balance(df)
-    strat_key = df["treatment"].astype(str) + "_" + df["visit"].astype(str)
-    train, test = train_test_split(
-        df, test_size=0.30, random_state=args.seed, stratify=strat_key
-    )
-    encoder = make_preprocessor()
-    x_train, x_test = transform_features(encoder, train, test)
-    t_train = train["treatment"].to_numpy()
-    t_test = test["treatment"].to_numpy()
-    y_train = train["visit"].to_numpy(dtype=int)
-    y_test = test["visit"].to_numpy(dtype=int)
-
-    x_train_t, y_train_t = x_train[t_train == 1], y_train[t_train == 1]
-    x_train_c, y_train_c = x_train[t_train == 0], y_train[t_train == 0]
-    x_test_t = x_test[t_test == 1]
-    y_test_t = y_test[t_test == 1]
-
-    raw_treated_model = make_classifier(args.seed).fit(x_train_t, y_train_t)
-    raw_test_treated = raw_treated_model.predict_proba(x_test_t)[:, 1]
-    calibrated_treated = CalibratedClassifierCV(
-        estimator=make_classifier(args.seed), method="isotonic", cv=5
-    ).fit(x_train_t, y_train_t)
-    calibrated_control = CalibratedClassifierCV(
-        estimator=make_classifier(args.seed), method="isotonic", cv=5
-    ).fit(x_train_c, y_train_c)
-    p1_test = calibrated_treated.predict_proba(x_test)[:, 1]
-    p0_test = calibrated_control.predict_proba(x_test)[:, 1]
-
-    # Each pseudo-outcome uses the opposite arm's model, never a model trained
-    # on the customer's own observed outcome.
-    p0_for_treated = calibrated_control.predict_proba(x_train_t)[:, 1]
-    p1_for_control = calibrated_treated.predict_proba(x_train_c)[:, 1]
-    pseudo_treated = y_train_t - p0_for_treated
-    pseudo_control = p1_for_control - y_train_c
-    tau1 = HistGradientBoostingRegressor(
-        max_iter=100, max_leaf_nodes=10, learning_rate=0.05, l2_regularization=2.0, random_state=args.seed
-    ).fit(x_train_t, pseudo_treated)
-    tau0 = HistGradientBoostingRegressor(
-        max_iter=100, max_leaf_nodes=10, learning_rate=0.05, l2_regularization=2.0, random_state=args.seed + 1
-    ).fit(x_train_c, pseudo_control)
-    propensity = float(t_train.mean())
-    tau_x = propensity * tau0.predict(x_test) + (1 - propensity) * tau1.predict(x_test)
-
-    scores = {
-        "Random": np.random.default_rng(args.seed).random(len(test)),
-        "RFM": test["history"].to_numpy(dtype=float),
-        "Calibrated EV": p1_test * np.log1p(test["history"].to_numpy(dtype=float)),
-        "X-learner": tau_x,
-    }
-    metrics = []
-    chosen: dict[str, np.ndarray] = {}
-    for offset, (key, label) in enumerate(METHODS):
-        result, indices = evaluate_shortlist(
-            scores[key],
-            label,
-            test,
-            args.k,
-            args.unit_cost,
-            args.bootstrap_reps,
-            args.seed + 100 + offset,
-        )
-        metrics.append(result)
-        chosen[key] = indices
-
-    profile = profile_shortlists(test, chosen)
-    overlap = len(set(chosen["Calibrated EV"]).intersection(chosen["X-learner"]))
-    jaccard = overlap / len(set(chosen["Calibrated EV"]).union(chosen["X-learner"]))
-    treated_rate = float(df.loc[df["treatment"] == 1, "visit"].mean())
-    control_rate = float(df.loc[df["treatment"] == 0, "visit"].mean())
-    treated_spend = float(df.loc[df["treatment"] == 1, "spend"].mean())
-    control_spend = float(df.loc[df["treatment"] == 0, "spend"].mean())
-    balance_by_field = balance.groupby("feature_field")["abs_smd"].max()
-
+    if args.figures_only:
+        redraw_figures(args.output_dir.resolve())
+        return
+    start = time.time()
+    out = args.output_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    data_path = args.data.resolve()
+    digest = md5sum(data_path)
+    if digest != EXPECTED_MD5:
+        print(f"WARNING: data md5 {digest} differs from expected {EXPECTED_MD5}", file=sys.stderr)
+    df_all = load_data(data_path)
     results = {
-        "data": {
-            "source": DATA_URL,
-            "source_rows": int(len(pd.read_csv(args.data))),
-            "two_arm_n": int(len(df)),
-            "train_n": int(len(train)),
-            "test_n": int(len(test)),
-            "treated_n": int((df["treatment"] == 1).sum()),
-            "control_n": int((df["treatment"] == 0).sum()),
-            "treatment_rate": float(df["treatment"].mean()),
-            "outcome_definition": "Website visit within two weeks of the randomized email campaign",
-        },
-        "design": {
-            "seed": args.seed,
-            "test_fraction": 0.30,
-            "k": args.k,
-            "unit_cost": args.unit_cost,
-            "unit_cost_is_scenario_assumption": True,
-            "max_absolute_smd": float(balance_by_field.max()),
-            "balance_feature_count": int(len(balance_by_field)),
-            "balance_fields_under_010": int((balance_by_field < 0.10).sum()),
-            "features": FEATURES,
-        },
-        "overall": {
-            "control_visit_rate": control_rate,
-            "treated_visit_rate": treated_rate,
-            "visit_lift": treated_rate - control_rate,
-            "control_spend_per_customer": control_spend,
-            "treated_spend_per_customer": treated_spend,
-            "spend_lift_per_customer": treated_spend - control_spend,
-        },
-        "calibration": {
-            "brier_uncalibrated": float(brier_score_loss(y_test_t, raw_test_treated)),
-            "brier_isotonic": float(
-                brier_score_loss(y_test_t, calibrated_treated.predict_proba(x_test_t)[:, 1])
-            ),
-        },
-        "shortlists": metrics,
-        "overlap": {
-            "calibrated_ev_x_xlearner_n": int(overlap),
-            "calibrated_ev_x_xlearner_pct_of_k": float(overlap / args.k),
-            "jaccard": float(jaccard),
-        },
-        "profiles": profile.to_dict(orient="records"),
-        "interpretation": {
-            "economic_metric": "Incremental gross spend less assumed contact cost; not accounting profit.",
-            "source_intervention": "Randomized email. A catalog/voucher campaign is an external-validity assumption.",
-            "uncertainty": "Visit intervals use a normal approximation; spend intervals use a stratified percentile bootstrap.",
-        },
+        "meta": {"script": "prospect_selection.py", "quick": bool(args.quick)},
+        "data": {"source": DATA_URL, "file": "data/hillstrom.csv", "md5": digest, "md5_expected": EXPECTED_MD5,
+                 "md5_ok": digest == EXPECTED_MD5, "source_rows": int(len(df_all)),
+                 "outcome_window": "Two weeks after the email (Hillstrom 2008)"},
+        "design": {"primary_outcome": "visit", "secondary_outcome": "spend (gross revenue)"},
     }
+    print("Main analysis: cross-fitted evaluation on Womens E-Mail vs No E-Mail", flush=True)
+    run_main(args, df_all, out, results)
+    if not args.skip_two_email:
+        print("Two-email extension on all customers", flush=True)
+        t0 = time.time()
+        run_two_email(args, df_all, out, results)
+        print(f"  two-email extension done in {time.time() - t0:.0f}s", flush=True)
+    results["meta"]["run_seconds"] = round(time.time() - start, 1)
+    with (out / "results.json").open("w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2, default=lambda o: list(o) if isinstance(o, tuple) else str(o))
 
-    balance.to_csv(output / "covariate_balance.csv", index=False)
-    pd.DataFrame(metrics).to_csv(output / "shortlist_metrics.csv", index=False)
-    profile.to_csv(output / "shortlist_profiles.csv", index=False)
-    with (output / "results.json").open("w", encoding="utf-8") as file:
-        json.dump(results, file, indent=2)
-
-    save_calibration_plot(
-        y_test_t,
-        raw_test_treated,
-        calibrated_treated.predict_proba(x_test_t)[:, 1],
-        output / "calibration.png",
-    )
-    save_qini_plot(
-        {
-            "RFM history": scores["RFM"],
-            "Calibrated EV": scores["Calibrated EV"],
-            "X-learner uplift": scores["X-learner"],
-        },
-        t_test,
-        y_test,
-        args.k,
-        output / "qini.png",
-    )
-    save_balance_plot(balance, output / "balance.png")
-
-    print(f"Two-arm randomized cohort: {len(df):,} | Train: {len(train):,} | Holdout: {len(test):,}")
-    print(
-        f"Overall visit rates: control {control_rate:.2%} | treated {treated_rate:.2%} "
-        f"| lift {(treated_rate - control_rate):+.2%}"
-    )
-    print(
-        f"Maximum absolute pre-campaign SMD: {balance['abs_smd'].max():.3f} "
-        f"({(balance_by_field < 0.10).sum()}/{len(balance_by_field)} feature fields below 0.10)"
-    )
-    print(
-        f"Brier score, treated holdout: raw {results['calibration']['brier_uncalibrated']:.5f} "
-        f"| isotonic {results['calibration']['brier_isotonic']:.5f}"
-    )
-    print(f"\nTop-{args.k:,} randomized holdout comparison; unit contact cost = ${args.unit_cost:.2f}")
-    printable = pd.DataFrame(metrics)[
-        ["method", "treated_n", "control_n", "visit_lift", "spend_lift_per_customer", "spend_ci_low", "spend_ci_high", "net_contribution"]
-    ].copy()
-    with pd.option_context("display.max_columns", None, "display.width", 160):
-        print(printable.to_string(index=False, float_format=lambda x: f"{x:,.4f}"))
-    print(f"\nTop-{args.k:,} overlap (EV vs X-learner): {overlap} ({overlap / args.k:.1%}); Jaccard {jaccard:.1%}")
-    print(f"Analysis outputs: {output}")
+    # console summary
+    cf = results["crossfit"]["at_cap"]
+    print(f"\nCap q = {args.q:.5f}, {results['design']['selected_n_at_cap']:,} of {results['data']['two_arm_n']:,} selected")
+    print(f"{'policy':34s} {'visit pp':>9s} {'95% CI':>17s} {'rep mean±sd':>14s} {'spend $':>8s} {'95% CI':>17s}")
+    for p in POLICIES:
+        r = cf[p]
+        print(f"{POLICIES[p]:34s} {100*r['visit_lift']:9.2f} [{100*r['visit_ci'][0]:6.2f},{100*r['visit_ci'][1]:6.2f}]"
+              f" {100*r['repeat_visit_mean']:7.2f}±{100*r['repeat_visit_sd']:4.2f}"
+              f" {r['spend_lift']:8.2f} [{r['spend_ci'][0]:6.2f},{r['spend_ci'][1]:6.2f}]")
+    ss = results["single_split"]["policies"]
+    print(f"\nSingle split seed 42, top 1,500: X-learner visit {ss['x_learner']['visit_lift']:.4f}, RFM spend {ss['rfm']['spend_lift']:.4f}")
+    print(f"Run time {results['meta']['run_seconds']}s. Outputs in {out}")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        raise
+    main()
