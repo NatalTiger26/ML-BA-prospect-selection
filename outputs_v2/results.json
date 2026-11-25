@@ -2,7 +2,7 @@
   "meta": {
     "script": "prospect_selection_v2.py",
     "quick": false,
-    "run_seconds": 91.6
+    "run_seconds": 158.4
   },
   "data": {
     "source": "http://www.minethatdata.com/Kevin_Hillstrom_MineThatData_E-MailAnalytics_DataMiningChallenge_2008.03.20.csv",
@@ -2293,5 +2293,297 @@
     },
     "x_beats_rfm_visit_count": 10,
     "x_beats_rule_visit_count": 7
+  },
+  "tier2": {
+    "n": 64000,
+    "arm_shares": {
+      "none": 0.33290625,
+      "womens": 0.334171875,
+      "mens": 0.332921875
+    },
+    "q": 0.15625,
+    "fold_seed": 0,
+    "estimator": "Hajek IPW with empirical arm shares. Incremental outcome per contacted customer relative to sending no email.",
+    "policies": {
+      "uplift_womens": {
+        "label": "Uplift model, women's email only",
+        "visit": 0.0794104733866007,
+        "visit_ci": [
+          0.06339427116568648,
+          0.09640688978796644
+        ],
+        "spend": 0.825815258085219,
+        "spend_ci": [
+          0.1421432703763983,
+          1.4893430541210777
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 0.0
+      },
+      "uplift_mens": {
+        "label": "Uplift model, men's email only",
+        "visit": 0.09335192351251739,
+        "visit_ci": [
+          0.07359898185039589,
+          0.11289469919380073
+        ],
+        "spend": 0.7640518702799455,
+        "spend_ci": [
+          -0.1083283854636923,
+          1.6693638925674386
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 1.0
+      },
+      "uplift_best_email": {
+        "label": "Uplift model, best email per customer",
+        "visit": 0.0887597649421898,
+        "visit_ci": [
+          0.07086630388206847,
+          0.10865311038424584
+        ],
+        "spend": 0.4769908648890585,
+        "spend_ci": [
+          -0.334309125502327,
+          1.2778352848784198
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 0.7464000000000001
+      },
+      "rule_buyer_category": {
+        "label": "Rule: men's buyers get men's email, others women's, by history",
+        "visit": 0.08690870930730962,
+        "visit_ci": [
+          0.06869600421004869,
+          0.10520589239638699
+        ],
+        "spend": 0.8924569682783613,
+        "spend_ci": [
+          0.15240989200943617,
+          1.620108903503808
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 0.6564
+      },
+      "random_womens": {
+        "label": "Random, women's email",
+        "visit": 0.039471176036511846,
+        "visit_ci": [
+          0.023604289579925036,
+          0.05671556119339121
+        ],
+        "spend": -0.3810992727067699,
+        "spend_ci": [
+          -1.0692968393870272,
+          0.27033415066987004
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 0.0
+      },
+      "random_mens": {
+        "label": "Random, men's email",
+        "visit": 0.0828671635490152,
+        "visit_ci": [
+          0.06564186392341677,
+          0.09995438499607417
+        ],
+        "spend": 0.5069801967802292,
+        "spend_ci": [
+          -0.25413795377633874,
+          1.3173839376051002
+        ],
+        "selected_share": 0.15625,
+        "share_sent_mens": 1.0
+      }
+    },
+    "diffs": {
+      "vs_uplift_womens": {
+        "uplift_mens": {
+          "visit_diff": 0.013941450125916688,
+          "visit_ci": [
+            -0.009573995387353644,
+            0.03768343963746946
+          ],
+          "spend_diff": -0.06176338780527357,
+          "spend_ci": [
+            -1.130957171474822,
+            1.0640230803200326
+          ]
+        },
+        "uplift_best_email": {
+          "visit_diff": 0.009349291555589098,
+          "visit_ci": [
+            -0.011359272171002528,
+            0.03038165025015489
+          ],
+          "spend_diff": -0.34882439319616054,
+          "spend_ci": [
+            -1.2364154894578325,
+            0.49743733758226
+          ]
+        },
+        "rule_buyer_category": {
+          "visit_diff": 0.007498235920708918,
+          "visit_ci": [
+            -0.01641043179684578,
+            0.0296373638938367
+          ],
+          "spend_diff": 0.06664171019314225,
+          "spend_ci": [
+            -0.8908317338725098,
+            0.9866592351379243
+          ]
+        },
+        "random_womens": {
+          "visit_diff": -0.03993929735008886,
+          "visit_ci": [
+            -0.06098195667334245,
+            -0.018653960738902232
+          ],
+          "spend_diff": -1.2069145307919888,
+          "spend_ci": [
+            -2.063745395240427,
+            -0.3792104574977796
+          ]
+        },
+        "random_mens": {
+          "visit_diff": 0.003456690162414497,
+          "visit_ci": [
+            -0.020956928764044633,
+            0.026298050085358248
+          ],
+          "spend_diff": -0.31883506130498984,
+          "spend_ci": [
+            -1.2360737170213951,
+            0.5748311638166161
+          ]
+        }
+      },
+      "vs_rule_buyer_category": {
+        "uplift_womens": {
+          "visit_diff": -0.007498235920708918,
+          "visit_ci": [
+            -0.029637363893836737,
+            0.016410431796845776
+          ],
+          "spend_diff": -0.06664171019314225,
+          "spend_ci": [
+            -0.9866592351379272,
+            0.8908317338725094
+          ]
+        },
+        "uplift_mens": {
+          "visit_diff": 0.00644321420520777,
+          "visit_ci": [
+            -0.016064332516395736,
+            0.02876061966259867
+          ],
+          "spend_diff": -0.12840509799841582,
+          "spend_ci": [
+            -1.0979418160750314,
+            0.8399717116624351
+          ]
+        },
+        "uplift_best_email": {
+          "visit_diff": 0.0018510556348801804,
+          "visit_ci": [
+            -0.020897074763574133,
+            0.024067380053052534
+          ],
+          "spend_diff": -0.4154661033893028,
+          "spend_ci": [
+            -1.4127775054187899,
+            0.5671488443258027
+          ]
+        },
+        "random_womens": {
+          "visit_diff": -0.04743753327079778,
+          "visit_ci": [
+            -0.07030666666699939,
+            -0.023907722442806686
+          ],
+          "spend_diff": -1.273556240985131,
+          "spend_ci": [
+            -2.2648851586510017,
+            -0.27608213820982924
+          ]
+        },
+        "random_mens": {
+          "visit_diff": -0.004041545758294421,
+          "visit_ci": [
+            -0.027590751588443617,
+            0.01804631337175832
+          ],
+          "spend_diff": -0.3854767714981321,
+          "spend_ci": [
+            -1.384414053398332,
+            0.6331881974181389
+          ]
+        }
+      },
+      "vs_random_mens": {
+        "uplift_womens": {
+          "visit_diff": -0.003456690162414497,
+          "visit_ci": [
+            -0.02629805008535826,
+            0.020956928764044612
+          ],
+          "spend_diff": 0.31883506130498984,
+          "spend_ci": [
+            -0.5748311638166161,
+            1.2360737170213951
+          ]
+        },
+        "uplift_mens": {
+          "visit_diff": 0.010484759963502191,
+          "visit_ci": [
+            -0.01234240079132022,
+            0.03367590299187366
+          ],
+          "spend_diff": 0.25707167349971627,
+          "spend_ci": [
+            -0.8016883975209912,
+            1.3270224942285385
+          ]
+        },
+        "uplift_best_email": {
+          "visit_diff": 0.005892601393174601,
+          "visit_ci": [
+            -0.017054197813403144,
+            0.029101474421022316
+          ],
+          "spend_diff": -0.0299893318911707,
+          "spend_ci": [
+            -1.0132631737117705,
+            0.9811601194005841
+          ]
+        },
+        "rule_buyer_category": {
+          "visit_diff": 0.004041545758294421,
+          "visit_ci": [
+            -0.018046313371758337,
+            0.027590751588443565
+          ],
+          "spend_diff": 0.3854767714981321,
+          "spend_ci": [
+            -0.6331881974181393,
+            1.3844140533983318
+          ]
+        },
+        "random_womens": {
+          "visit_diff": -0.043395987512503356,
+          "visit_ci": [
+            -0.06582598443458293,
+            -0.019731709692345833
+          ],
+          "spend_diff": -0.8880794694869991,
+          "spend_ci": [
+            -1.8424536971404522,
+            0.03913501543987456
+          ]
+        }
+      }
+    },
+    "share_customers_men_better": 0.743953125
   }
 }

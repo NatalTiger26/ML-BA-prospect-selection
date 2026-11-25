@@ -31,6 +31,11 @@ v1 files are unchanged: `prospect_selection.py`, `outputs/`, `slides/build_slide
 - Kept: Random, RFM, X-learner (built exactly as in v1).
 - Calibrated EV moved to the appendix.
 
+## Tier 2 extension
+
+- Two-email decision on all 64,000 customers. Cross-fitted visit model per arm. Policies: targeted women's email, targeted men's email, best email per customer, buyer-category rule, random with each email. Hajek IPW with the known arm shares, bootstrap intervals and paired differences.
+- Slide 7 now shows this extension. The robustness-across-the-cap exhibit moved to appendix A1.
+
 ## Storyline
 
 - v1: "The X-learner wins on visits. The business case fails at $5."

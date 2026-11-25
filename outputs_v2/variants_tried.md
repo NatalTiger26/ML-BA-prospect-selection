@@ -33,4 +33,12 @@ None of these changed a policy, a model, a fold, the cap or the bootstrap. They 
 
 ## Tier 2
 
-Not run yet at the time of the Tier 1 commit.
+Protocol fixed before running: all 64,000 customers, 5-fold cross-fitting on fold seed 0 stratified on (arm, visit), one HGB visit model per arm (v1 settings), top q inside each fold, Hajek IPW with empirical arm shares, 2,000 bootstrap draws stratified by arm.
+
+| # | What | Why | Effect |
+|---|---|---|---|
+| 4 | First Tier 2 run | First results | Rule gave +7.44 pp. |
+| 5 | Fixed the buyer-category rule | Implementation error. The code sent the men's email only to men's-only buyers. The specification says men's buyers (including those who also bought women's) get the men's email. | Rule now +8.69 pp. Other policies unchanged. Both runs are reported here. |
+| 6 | Added paired differences vs "random, men's email" | After seeing that random men's email scored close to the targeted lists. Display only. | None on point estimates. |
+
+Optional item 14 (logistic regression vs HGB chosen by inner-fold Qini) was not run. Out-of-fold, features explain about 2.7% of visit variance, so a model switch is unlikely to matter, and adding a selection step adds risk. No other variants were tried.

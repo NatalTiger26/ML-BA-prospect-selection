@@ -553,30 +553,40 @@ class Deck:
     def s7_two_email(self):
         t2 = self.r["tier2"]
         P = t2["policies"]
-        s = background(self.prs)
-        better = "men's" if P["uplift_mens"]["visit"] > P["uplift_womens"]["visit"] else "women's"
-        header(s, "07  /  Extension: two emails", f"With both emails available, the {better} email list scores higher on visits",
-               f"All {n0(t2['n'])} customers, three arms. Inverse-probability weighting. Cap {pct(t2['q'], 1)}. 95% bootstrap intervals.")
-        box(s, 0.68, 1.75, 11.97, 4.2, PANEL)
-        picture(s, self.figs / "two_email.png", 0.78, 1.82, 11.77, 4.05)
         dv = t2["diffs"]["vs_uplift_womens"]
         dr = t2["diffs"]["vs_rule_buyer_category"]
+        dm = t2["diffs"]["vs_random_mens"]
+        s = background(self.prs)
+        rm_vs_uw = dv["random_mens"]["visit_ci"]
+        if rm_vs_uw[0] <= 0 <= rm_vs_uw[1]:
+            title = "Choosing the email matters as much as choosing the customers"
+        else:
+            title = "With both emails, targeting still adds visits beyond the email choice"
+        header(s, "07  /  Extension: two emails", title,
+               f"All {n0(t2['n'])} customers, three arms. Inverse-probability weighting. Cap {pct(t2['q'], 1)}. One fold seed. 95% bootstrap intervals.")
+        box(s, 0.68, 1.75, 11.97, 4.2, PANEL)
+        picture(s, self.figs / "two_email.png", 0.78, 1.82, 11.77, 4.05)
         box(s, 0.68, 6.08, 11.97, 0.92, PANEL_LIGHT)
         tag(s, "RESULT", 0.9, 6.18)
-        text(s, f"Men's-email uplift list minus women's-email uplift list: {spp(dv['uplift_mens']['visit_diff'])} pp {ci_pp(dv['uplift_mens']['visit_ci'])}.   "
-                f"Best email per customer minus buyer-category rule: {spp(dr['uplift_best_email']['visit_diff'])} pp {ci_pp(dr['uplift_best_email']['visit_ci'])}.",
+        text(s, f"Random men's email minus targeted women's-email list: {spp(dv['random_mens']['visit_diff'])} pp {ci_pp(dv['random_mens']['visit_ci'])}.   "
+                f"Men's-email uplift list minus buyer-category rule: {spp(dr['uplift_mens']['visit_diff'])} pp {ci_pp(dr['uplift_mens']['visit_ci'])}.",
              0.9, 6.5, 11.6, 0.45, 12, WHITE, True)
         footer(s, 7, self.total)
         self.add_notes(s, 7, "Two-email extension", SPEAKERS[3], 75, [
             f"Question. If the retailer could send either email to its {pct(t2['q'], 1)} list, which email and to whom? We use all {n0(t2['n'])} customers and all three arms.",
-            "Method. Cross-fitted visit models for each arm. Each policy assigns an email or none. We score policies by inverse-probability weighting with the known random arm shares. "
-            "Results are extra visits and spend per contacted customer, relative to sending nothing.",
-            f"Result. Uplift list with the men's email only: {spp(P['uplift_mens']['visit'])} pp {ci_pp(P['uplift_mens']['visit_ci'])}, {usd(P['uplift_mens']['spend'])} spend. "
-            f"Best email per customer: {spp(P['uplift_best_email']['visit'])} pp. Women's email only: {spp(P['uplift_womens']['visit'])} pp {ci_pp(P['uplift_womens']['visit_ci'])}. "
-            f"Buyer-category rule: {spp(P['rule_buyer_category']['visit'])} pp {ci_pp(P['rule_buyer_category']['visit_ci'])}.",
-            f"Paired. Men's-only minus women's-only uplift list is {spp(dv['uplift_mens']['visit_diff'])} pp {ci_pp(dv['uplift_mens']['visit_ci'])}. "
-            f"Best email minus the simple rule is {spp(dr['uplift_best_email']['visit_diff'])} pp {ci_pp(dr['uplift_best_email']['visit_ci'])}.",
-            "Caution. This is one fold seed and an extension, not our main decision. Picking the best email per customer adds selection noise, which may be why it does not beat the men's-only list.",
+            "Method. Cross-fitted visit models for each arm. Each policy assigns an email or none to each customer. We score policies by inverse-probability weighting "
+            "with the known random arm shares. Results are extra visits and spend per contacted customer, relative to sending nothing.",
+            f"Result. Women's email to a random list: {spp(P['random_womens']['visit'])} pp. Men's email to a random list: {spp(P['random_mens']['visit'])} pp. "
+            f"Targeted women's-email list: {spp(P['uplift_womens']['visit'])} pp {ci_pp(P['uplift_womens']['visit_ci'])}. "
+            f"Targeted men's-email list: {spp(P['uplift_mens']['visit'])} pp {ci_pp(P['uplift_mens']['visit_ci'])}. "
+            f"Best email per customer: {spp(P['uplift_best_email']['visit'])} pp. Buyer-category rule: {spp(P['rule_buyer_category']['visit'])} pp {ci_pp(P['rule_buyer_category']['visit_ci'])}.",
+            f"Paired. The men's email sent at random is within {spp(dv['random_mens']['visit_diff'])} pp {ci_pp(dv['random_mens']['visit_ci'])} of the targeted women's-email list. "
+            f"So switching the email is worth about as much as targeting. The targeted men's list minus the buyer-category rule is "
+            f"{spp(dr['uplift_mens']['visit_diff'])} pp {ci_pp(dr['uplift_mens']['visit_ci'])}. Targeted men's list minus random men's is "
+            f"{spp(dm['uplift_mens']['visit_diff'])} pp {ci_pp(dm['uplift_mens']['visit_ci'])}. None of the gaps among the good policies is clearly established.",
+            f"Spend. The buyer-category rule gives {usd(P['rule_buyer_category']['spend'])} {ci_usd(P['rule_buyer_category']['spend_ci'])} and the "
+            f"targeted women's list {usd(P['uplift_womens']['spend'])} {ci_usd(P['uplift_womens']['spend_ci'])}. Spend intervals are wide.",
+            "Caution. This is one fold seed and an extension, not our main decision. It does suggest the retailer should test the men's email, not only the women's.",
         ], "Finally, what we cannot claim.")
 
     # slide 8 --------------------------------------------------------------
@@ -817,8 +827,13 @@ def presenter_md(deck: Deck) -> str:
     ]
     if t2:
         P = t2["policies"]
+        dv = t2["diffs"]["vs_uplift_womens"]
         qa.append(("Which email should be sent if both are available?",
-                   f"In our IPW extension the men's-email uplift list gave {spp(P['uplift_mens']['visit'])} pp {ci_pp(P['uplift_mens']['visit_ci'])} vs {spp(P['uplift_womens']['visit'])} pp for the women's email list. One fold seed only."))
+                   f"In our IPW extension the targeted men's-email list gave {spp(P['uplift_mens']['visit'])} pp {ci_pp(P['uplift_mens']['visit_ci'])} "
+                   f"and the targeted women's-email list {spp(P['uplift_womens']['visit'])} pp {ci_pp(P['uplift_womens']['visit_ci'])}. "
+                   f"Even the men's email sent at random gave {spp(P['random_mens']['visit'])} pp. The gaps among these policies are not established. One fold seed only."))
+        qa.append(("How does IPW work here?",
+                   f"Arms were assigned with known shares (about {pct(t2['arm_shares']['none'], 0)} each). A policy's value is the weighted average outcome of customers whose actual arm matches what the policy would send them, weighted by one over the arm share. Self-normalised. We subtract the no-email value and divide by the share contacted."))
     lines += ["## Q&A bank", ""]
     for i, (qq, aa) in enumerate(qa, 1):
         lines += [f"**{i}. {qq}**", "", aa, ""]

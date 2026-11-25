@@ -84,16 +84,17 @@ Transition: Visits are the primary goal. Spend tells a different story.
 - Sensitivity for RFM: 30% margin $0.32, 50% margin $0.54, 60% margin $0.64. Any contact cost above roughly these values loses money. That is why a $5 cost could not work.
 - Choice depends on the objective. If the retailer values visits (traffic, engagement), use the women's rule. If it values short-term revenue, RFM looks better but is uncertain.
 
-Transition: Does this hold at other caps?
+Transition: What if we could also send the men's email?
 
-### Slide 7. Robustness across the cap
+### Slide 7. Two-email extension
 *Speaker 3, 1:15*
 
-- Result. At caps from 10% to 50%, the uplift models and the women's rule stay close on visits. X-learner minus rule ranges from -0.4 to +1.1 pp over that range.
-- At the smallest cap, 5%, the rule scores +9.3 pp and the X-learner +7.6 pp. Lists are small there and intervals are wide.
-- RFM is at or below random on visits at 8 of 10 caps. Its spend lead shrinks as the cap grows. At 50% RFM spend lift is $0.35.
-- At the old v1 cap of 11.7%, cross-fitted: rule +7.7 pp [5.7, 9.8], X-learner +6.7 pp [4.7, 8.9], RFM +6.5 pp.
-- So the conclusion does not depend on the exact cap we chose.
+- Question. If the retailer could send either email to its 15.6% list, which email and to whom? We use all 64,000 customers and all three arms.
+- Method. Cross-fitted visit models for each arm. Each policy assigns an email or none to each customer. We score policies by inverse-probability weighting with the known random arm shares. Results are extra visits and spend per contacted customer, relative to sending nothing.
+- Result. Women's email to a random list: +3.9 pp. Men's email to a random list: +8.3 pp. Targeted women's-email list: +7.9 pp [6.3, 9.6]. Targeted men's-email list: +9.3 pp [7.4, 11.3]. Best email per customer: +8.9 pp. Buyer-category rule: +8.7 pp [6.9, 10.5].
+- Paired. The men's email sent at random is within +0.3 pp [-2.1, 2.6] of the targeted women's-email list. So switching the email is worth about as much as targeting. The targeted men's list minus the buyer-category rule is +0.6 pp [-1.6, 2.9]. Targeted men's list minus random men's is +1.0 pp [-1.2, 3.4]. None of the gaps among the good policies is clearly established.
+- Spend. The buyer-category rule gives $0.89 [$0.15, $1.62] and the targeted women's list $0.83 [$0.14, $1.49]. Spend intervals are wide.
+- Caution. This is one fold seed and an extension, not our main decision. It does suggest the retailer should test the men's email, not only the women's.
 
 Transition: Finally, what we cannot claim.
 
@@ -108,26 +109,35 @@ Transition: Finally, what we cannot claim.
 - Speculation. A useful next step is a prospective test of the rule against the best model with a larger sample and a margin field.
 - Close. The decision is well posed, the evaluation is causal, and a simple rule is the honest recommendation for visits.
 
-### Slide A1. v1 continuity
+### Slide A1. Robustness across the cap
+*Speaker 3, 1:15*
+
+- Result. At caps from 10% to 50%, the uplift models and the women's rule stay close on visits. X-learner minus rule ranges from -0.4 to +1.1 pp over that range.
+- At the smallest cap, 5%, the rule scores +9.3 pp and the X-learner +7.6 pp. Lists are small there and intervals are wide.
+- RFM is at or below random on visits at 8 of 10 caps. Its spend lead shrinks as the cap grows. At 50% RFM spend lift is $0.35.
+- At the old v1 cap of 11.7%, cross-fitted: rule +7.7 pp [5.7, 9.8], X-learner +6.7 pp [4.7, 8.9], RFM +6.5 pp.
+- So the conclusion does not depend on the exact cap we chose.
+
+### Slide A2. v1 continuity
 *Any speaker, 0:00*
 
 - The v2 script reruns v1 exactly. X-learner visit lift 0.0947 and RFM spend lift 1.9962 match v1.
 - Seed 42 was the most favourable of 21 splits for the X-learner (rank 1).
 
-### Slide A2. Calibrated EV and calibration
+### Slide A3. Calibrated EV and calibration
 *Any speaker, 0:00*
 
 - Calibrated EV gives +6.3 pp visits and $0.36 spend, cross-fitted. It sits between RFM and the rule.
 - Calibration changes probability levels, not the order of one model's scores. It matters for expected-value arithmetic, not for ranking.
 - Brier differences are tiny in both directions: v1 split 0.12519 to 0.12547, cross-fitted 0.12555 to 0.12543.
 
-### Slide A3. Qini curve
+### Slide A4. Qini curve
 *Any speaker, 0:00*
 
 - At the cap the Qini value (extra visits among the first 15.6%) is 238 for the rule, 249 for the X-learner, 265 for the T-learner and 181 for RFM.
 - Fact. 55% of customers are past women's buyers. Beyond that share the rule has no women's buyers left, so its curve flattens.
 
-### Slide A4. Shortlist profiles
+### Slide A5. Shortlist profiles
 *Any speaker, 0:00*
 
 - Recency is months since last purchase. Newbie means a new customer in the past twelve months.
@@ -214,3 +224,11 @@ Unknown. The tested intervention is an email. A costlier channel needs its own r
 **20. What would you recommend the retailer do?**
 
 For visits, send to past women's buyers ranked by history, because it matches the models and is transparent. Keep a random holdout so the next campaign can test it again.
+
+**21. Which email should be sent if both are available?**
+
+In our IPW extension the targeted men's-email list gave +9.3 pp [7.4, 11.3] and the targeted women's-email list +7.9 pp [6.3, 9.6]. Even the men's email sent at random gave +8.3 pp. The gaps among these policies are not established. One fold seed only.
+
+**22. How does IPW work here?**
+
+Arms were assigned with known shares (about 33% each). A policy's value is the weighted average outcome of customers whose actual arm matches what the policy would send them, weighted by one over the arm share. Self-normalised. We subtract the no-email value and divide by the share contacted.

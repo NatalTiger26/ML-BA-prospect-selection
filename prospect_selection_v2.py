@@ -914,11 +914,10 @@ def run_tier2(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
     tiebreak = np.random.default_rng(30_000).random(n)
     hist = df["history"].to_numpy(dtype=float)
     mens_buyer = df["mens"].to_numpy() == 1
-    womens_buyer = df["womens"].to_numpy() == 1
 
     # Each policy: (score for ranking, email assigned to a selected customer)
     best_email = np.where(up_m > up_w, "mens", "womens")
-    rule_email = np.where(mens_buyer & ~womens_buyer, "mens", "womens")
+    rule_email = np.where(mens_buyer, "mens", "womens")  # past men's buyers (including both-category buyers)
     policies = {
         "uplift_womens": (up_w, np.full(n, "womens")),
         "uplift_mens": (up_m, np.full(n, "mens")),
@@ -931,7 +930,7 @@ def run_tier2(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
         "uplift_womens": "Uplift model, women's email only",
         "uplift_mens": "Uplift model, men's email only",
         "uplift_best_email": "Uplift model, best email per customer",
-        "rule_buyer_category": "Rule: men's-only buyers get men's email, others women's, by history",
+        "rule_buyer_category": "Rule: men's buyers get men's email, others women's, by history",
         "random_womens": "Random, women's email",
         "random_mens": "Random, men's email",
     }
@@ -983,7 +982,7 @@ def run_tier2(args, df_all: pd.DataFrame, out: Path, results: dict) -> None:
             "selected_share": sel_share[p],
             "share_sent_mens": float((assign[p] == "mens").mean() / max(sel_share[p], 1e-12)),
         }
-    refs = ["uplift_womens", "rule_buyer_category"]
+    refs = ["uplift_womens", "rule_buyer_category", "random_mens"]
     diffs = {}
     for ref in refs:
         diffs[f"vs_{ref}"] = {}
